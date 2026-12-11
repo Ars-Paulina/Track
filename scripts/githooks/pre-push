@@ -1,0 +1,23 @@
+#!/bin/sh
+# pre-push: only refs/heads/main may go to the public remote, and only after the privacy gate passes
+# on the exact commit being pushed. Installed by scripts/install-hooks.sh as .git/hooks/pre-push.
+# Args: $1 remote name, $2 remote URL. Stdin: <local ref> <local sha> <remote ref> <remote sha> per line.
+unset PUSH_TOKEN GH_TOKEN GITHUB_TOKEN  # the scanner below never sees a token
+url="$2"
+case "$url" in
+  https://github.com/Ars-Paulina/Track.git) ;;
+  *) echo "pre-push: refused: remote URL must be exactly https://github.com/Ars-Paulina/Track.git" >&2; exit 1 ;;
+esac
+gate="$(dirname "$0")/../../scripts/privacy_check.py"
+[ -f "$gate" ] || gate="$(git rev-parse --show-toplevel)/scripts/privacy_check.py"
+zero=0000000000000000000000000000000000000000
+while read -r lref lsha rref rsha; do
+  if [ "$rref" != "refs/heads/main" ]; then
+    echo "pre-push: refused: ref $rref (only refs/heads/main may be pushed; no tags, notes or other branches)" >&2; exit 1
+  fi
+  if [ "$lsha" = "$zero" ]; then
+    echo "pre-push: refused: deleting $rref" >&2; exit 1
+  fi
+  python3 "$gate" scan --commit "$lsha" </dev/null >&2 || { echo "pre-push: refused: privacy gate failed on $lsha" >&2; exit 1; }
+done
+exit 0

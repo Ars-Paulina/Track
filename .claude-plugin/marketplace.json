@@ -1,0 +1,7 @@
+{
+  "name": "track",
+  "owner": { "name": "Ars-Paulina" },
+  "plugins": [
+    { "name": "track", "source": "./", "description": "Project tracking docs and a per-folder keep list for skills and plugins." }
+  ]
+}

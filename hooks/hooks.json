@@ -1,0 +1,11 @@
+{
+  "description": "track: refresh the tracking docs when a session ends in a tracked folder, and keep a stable `track` launcher current.",
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [ { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/write-shim.js\"", "timeout": 10 } ] }
+    ],
+    "SessionEnd": [
+      { "hooks": [ { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/track-session-end.js\"", "timeout": 10 } ] }
+    ]
+  }
+}

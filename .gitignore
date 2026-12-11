@@ -1,0 +1,19 @@
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/
+
+# Local only: this folder's own tracking docs and session files (hold the owner's folder names).
+/STATE.md
+/ROADMAP.md
+/ARCHITECTURE.md
+/RESEARCH.md
+/CHANGELOG.md
+/DECISIONS.md
+/CLAUDE.md
+/.ignore
+/.claude/
+/.track.lock
+*.md.*.tmp
+__pycache__/
+*.pyc
+*.bak
+*.tmp

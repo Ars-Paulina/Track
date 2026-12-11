@@ -1,0 +1,1073 @@
+#!/usr/bin/env python3
+"""Self-check for track.py. Run: python3 scripts/test_track.py"""
+import hashlib, json, os, subprocess, sys, tempfile, time, unittest
+from pathlib import Path
+
+TRACK = Path(__file__).resolve().parent / "track.py"
+DOCS = ["STATE", "ROADMAP", "ARCHITECTURE", "RESEARCH", "CHANGELOG", "DECISIONS"]
+
+
+def h(p):
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.dir = self.tmp / "proj"
+        self.dir.mkdir()
+        self.glob = self.tmp / "settings.json"
+        self.glob.write_text(json.dumps({
+            "permissions": {"defaultMode": "auto"},
+            "enabledPlugins": {"a@m": True, "b@m": False},
+            "autoMode": {"environment": ["$defaults", f"**Trusted repo**: other mentions {self.dir} here"]},
+        }))
+        ch = self.tmp / "claude"
+        for s in ("alpha", "track", "pause", "safe-commit"):  # "track": a leftover personal copy, ignored
+            (ch / "skills" / s).mkdir(parents=True)
+            (ch / "skills" / s / "SKILL.md").write_text("x")
+        (ch / "skills" / "_archive").mkdir()
+        (ch / "commands").mkdir()
+        (ch / "commands" / "pause.md").write_text("x")
+        (ch / "commands" / "ask.md").write_text("x")
+        (ch / "workflows").mkdir()
+        (ch / "workflows" / "deep-dive.js").write_text("x")
+        self.data = self.tmp / "data"
+        self.data.mkdir()
+        self.write_picks()
+        (self.tmp / "home").mkdir()
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_", "TRACK_"))}
+        # HOME in tmp: a default path that slips past a seam lands here, never in the real config dir
+        self.env = dict(env, HOME=str(self.tmp / "home"), TRACK_TEST="1", TRACK_GLOBAL_SETTINGS=str(self.glob),
+                        TRACK_BACKUP_DIR=str(self.tmp / "backups"), TRACK_CLAUDE_HOME=str(ch),
+                        TRACK_DATA_DIR=str(self.data),
+                        TRACK_PROJECTS_DIR=str(self.tmp / "projects"), CLAUDE_CODE_SESSION_ID="me")
+
+    PICKS = {"schema_version": 1, "revision": 1,
+             "skills": {"pause": "on", "safe-commit": "on", "sigma": "on", "kappa": "name-only",
+                        "omega": "user-invocable-only", "notinstalled": "on"},
+             "plugins": ["zed@zm", "ghost@zm"], "hooks_all_off": False, "trust_line": True, "session_end_writer": True}
+
+    def write_picks(self, **over):
+        (self.data / "picks.json").write_text(json.dumps({**self.PICKS, **over}))
+
+    def run_t(self, *args, ok=True):
+        r = subprocess.run([sys.executable, str(TRACK), *map(str, args)], env=self.env, capture_output=True, text=True)
+        if ok:
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r
+
+    def snapshot(self):
+        return {str(p): h(p) for p in sorted(self.tmp.rglob("*")) if p.is_file() and ".lock" not in p.name}
+
+    def trust_count(self):
+        env = json.loads(self.glob.read_text())["autoMode"]["environment"]
+        return sum(1 for e in env if e.startswith(f"**Trusted repo**: {self.dir.resolve()} "))
+
+
+class TestInit(Base):
+    def test_green_init_creates_all(self):
+        self.run_t("init", self.dir)
+        for d in DOCS:
+            self.assertTrue((self.dir / f"{d}.md").read_text().startswith("updated: "))
+        self.assertIn("<!-- track:v1 -->", (self.dir / "STATE.md").read_text().splitlines()[1])
+        self.assertIn("<!-- track:start -->", (self.dir / "CLAUDE.md").read_text())
+        s = json.loads((self.dir / ".claude/settings.local.json").read_text())
+        self.assertIs(s["disableAllHooks"], False)
+        self.assertTrue(s["disableBundledSkills"])
+        self.assertEqual(s["enabledPlugins"], {"a@m": False, "b@m": False, "track@track": True})
+        self.assertEqual(s["skillOverrides"], {"alpha": "off", "ask": "off", "deep-dive": "off", "pause": "on", "safe-commit": "on"})
+        self.assertEqual(self.trust_count(), 1)
+        self.assertEqual(len(list((self.tmp / "backups").iterdir())), 1)
+        self.run_t("check", self.dir)
+
+    def test_green_init_flips_hooks_back_on(self):
+        (self.dir / ".claude").mkdir(parents=True, exist_ok=True)
+        (self.dir / ".claude/settings.local.json").write_text('{"disableAllHooks": true}\n')
+        self.run_t("init", self.dir)
+        s = json.loads((self.dir / ".claude/settings.local.json").read_text())
+        self.assertIs(s["disableAllHooks"], False)
+
+    def test_red_existing_doc_untouched(self):
+        (self.dir / "STATE.md").write_text("my own notes\n")
+        before = h(self.dir / "STATE.md")
+        r = self.run_t("init", self.dir)
+        self.assertEqual(h(self.dir / "STATE.md"), before)
+        self.assertIn("skipped STATE.md", r.stdout)
+
+    def test_edge_merge_keeps_old_keys_and_overrides(self):
+        p = self.dir / ".claude"
+        p.mkdir()
+        (p / "settings.local.json").write_text(json.dumps({
+            "disabledMcpjsonServers": ["graft"], "permissions": {"allow": ["Bash(python3 *)"]},
+            "skillOverrides": {"track": "off", "alpha": "on"}, "enabledPlugins": {"a@m": True}}))
+        r = self.run_t("init", self.dir)
+        s = json.loads((p / "settings.local.json").read_text())
+        self.assertEqual(s["disabledMcpjsonServers"], ["graft"])
+        self.assertEqual(s["permissions"], {"allow": ["Bash(python3 *)"]})
+        self.assertNotIn("defaultMode", s["permissions"])
+        self.assertNotIn("track", s["skillOverrides"])  # plugin skill now: the bare key goes
+        self.assertEqual(s["skillOverrides"]["alpha"], "on")  # folder opt-in kept
+        self.assertIs(s["enabledPlugins"]["a@m"], True)
+        self.assertNotIn("changed skillOverrides.alpha", r.stdout)
+        self.assertIn("kept on by folder choice: ['a@m', 'alpha']", r.stdout)
+
+    def test_green_settings_rerun_keeps_opt_ins_and_check_passes(self):
+        self.run_t("init", self.dir, "--no-global")
+        p = self.dir / ".claude" / "settings.local.json"
+        s = json.loads(p.read_text())
+        s["skillOverrides"]["alpha"] = "on"
+        s["enabledPlugins"]["b@m"] = True
+        p.write_text(json.dumps(s))
+        self.run_t("settings", self.dir)
+        s = json.loads(p.read_text())
+        self.assertEqual(s["skillOverrides"]["alpha"], "on")
+        self.assertIs(s["enabledPlugins"]["b@m"], True)
+        r = self.run_t("check", self.dir)
+        self.assertIn("note: on by folder choice (kept): ['b@m', 'alpha']", r.stdout)
+        self.assertIn("check: ok", r.stdout)
+
+    def test_edge_malformed_settings(self):
+        p = self.dir / ".claude"
+        p.mkdir()
+        (p / "settings.local.json").write_text("{not json")
+        r = self.run_t("init", self.dir, ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual((p / "settings.local.json").read_text(), "{not json")
+
+    def test_edge_twice_no_change(self):
+        self.run_t("init", self.dir)
+        before = self.snapshot()
+        r = self.run_t("init", self.dir)
+        self.assertEqual(self.snapshot(), before, r.stdout)
+        self.assertEqual(self.trust_count(), 1)
+
+    def test_edge_claude_md_append_only(self):
+        (self.dir / "CLAUDE.md").write_text("# Mine\nkeep me")
+        orig = (self.dir / "CLAUDE.md").read_bytes()
+        self.run_t("init", self.dir)
+        new = (self.dir / "CLAUDE.md").read_bytes()
+        self.assertTrue(new.startswith(orig))
+        self.assertEqual(new.count(b"<!-- track:start -->"), 1)
+        self.run_t("init", self.dir)
+        self.assertEqual((self.dir / "CLAUDE.md").read_bytes(), new)
+
+    def test_edge_gitignore_only_in_git_repo(self):
+        self.run_t("init", self.dir)
+        self.assertFalse((self.dir / ".gitignore").exists())
+        (self.dir / ".git").mkdir()
+        self.run_t("init", self.dir)
+        self.assertIn("*.md.*.tmp", (self.dir / ".gitignore").read_text())
+
+    def test_edge_gitignore_in_subfolder_of_repo(self):
+        subprocess.run(["git", "init", "-q", str(self.dir)], check=True)
+        sub = self.dir / "sub"
+        sub.mkdir()
+        self.run_t("init", sub)
+        self.assertEqual((sub / ".gitignore").read_text().splitlines(), [".track.lock", "*.md.*.tmp"])
+        self.assertFalse((self.dir / ".gitignore").exists())
+
+    def test_green_safe_commit_stays_on(self):
+        self.run_t("init", self.dir)
+        s = json.loads((self.dir / ".claude/settings.local.json").read_text())
+        self.assertEqual(s["skillOverrides"]["safe-commit"], "on")
+        s["skillOverrides"]["safe-commit"] = "off"  # hand edit or old init
+        (self.dir / ".claude/settings.local.json").write_text(json.dumps(s))
+        self.assertEqual(self.run_t("check", self.dir, ok=False).returncode, 1)
+        self.run_t("settings", self.dir)
+        self.run_t("check", self.dir)
+
+    def install_keep_items(self):
+        ch = Path(self.env["TRACK_CLAUDE_HOME"])
+        for n in ("kappa", "sigma"):
+            (ch / "skills" / n).mkdir(parents=True)
+            (ch / "skills" / n / "SKILL.md").write_text("x")
+        (ch / "commands" / "omega.md").write_text("x")
+        g = json.loads(self.glob.read_text())
+        g["enabledPlugins"]["zed@zm"] = False  # off globally, still kept on in the folder
+        self.glob.write_text(json.dumps(g))
+
+    def test_green_keep_list_written_with_modes(self):
+        self.install_keep_items()
+        self.run_t("init", self.dir)
+        s = json.loads((self.dir / ".claude/settings.local.json").read_text())
+        so, ep = s["skillOverrides"], s["enabledPlugins"]
+        self.assertEqual((so["sigma"], so["kappa"], so["omega"]), ("on", "name-only", "user-invocable-only"))
+        self.assertEqual(so["alpha"], "off")
+        self.assertIs(ep["zed@zm"], True)
+        self.assertIs(ep["a@m"], False)
+        self.assertNotIn("notinstalled", so)  # picked but not installed: not written
+        self.assertNotIn("ghost@zm", ep)
+        r = self.run_t("check", self.dir)
+        self.assertNotIn("folder choice", r.stdout)  # keep-list items are not reported as folder opt-ins
+
+    def test_red_keep_list_mode_drift_fails_check_and_settings_restores(self):
+        self.install_keep_items()
+        self.run_t("init", self.dir)
+        p = self.dir / ".claude/settings.local.json"
+        s = json.loads(p.read_text())
+        s["skillOverrides"]["kappa"] = "off"
+        s["enabledPlugins"]["zed@zm"] = False
+        p.write_text(json.dumps(s))
+        r = self.run_t("check", self.dir, ok=False)
+        self.assertIn("skill kappa is not 'name-only'", r.stdout)
+        self.assertIn("keep list are not on", r.stdout)
+        self.run_t("settings", self.dir)
+        self.run_t("check", self.dir)
+
+    def test_edge_folder_on_beats_weaker_keep_mode(self):
+        self.install_keep_items()
+        self.run_t("init", self.dir)
+        p = self.dir / ".claude/settings.local.json"
+        s = json.loads(p.read_text())
+        s["skillOverrides"]["kappa"] = "on"  # picks say name-only; the folder wants it fully on
+        p.write_text(json.dumps(s))
+        self.run_t("settings", self.dir)
+        self.assertEqual(json.loads(p.read_text())["skillOverrides"]["kappa"], "on")
+        r = self.run_t("check", self.dir)
+        self.assertIn("folder choice (kept): ['kappa']", r.stdout)
+
+    def test_edge_no_dir_in_non_git_folder_uses_cwd(self):
+        r = subprocess.run([sys.executable, str(TRACK), "init"], env=dict(self.env, GIT_CEILING_DIRECTORIES=str(self.tmp)),
+                           cwd=self.dir, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((self.dir / "STATE.md").exists())
+        self.assertFalse(any("fatal" in p.name for p in self.dir.iterdir()))
+
+    def test_red_relative_dir_rejected_nothing_created(self):
+        before = sorted(self.dir.iterdir())
+        r = subprocess.run([sys.executable, str(TRACK), "init", "fatal: not a git repository"], env=self.env,
+                           cwd=self.dir, capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(sorted(self.dir.iterdir()), before)
+
+    def test_refuses_real_settings_under_test(self):
+        env = dict(self.env)
+        del env["TRACK_GLOBAL_SETTINGS"]
+        r = subprocess.run([sys.executable, str(TRACK), "init", str(self.dir)], env=env, capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("refusing", r.stderr)
+
+
+class TestRepoTop(Base):
+    def make_repo_with_sub(self):
+        repo = self.tmp / "repo"
+        sub = repo / "sub"
+        sub.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        self.run_t("init", sub)
+        (repo / ".claude").mkdir()
+        return repo, sub
+
+    def test_red_repo_top_override_warned_by_check(self):
+        repo, sub = self.make_repo_with_sub()
+        (repo / ".claude/settings.local.json").write_text(json.dumps(
+            {"skillOverrides": {"alpha": "name-only", "track": "on"}, "enabledPlugins": {"a@m": True}}))
+        r = self.run_t("check", sub)  # a warning, not a failure
+        self.assertIn("WARN skill alpha: folder says 'off'", r.stdout)
+        self.assertIn("WARN plugin a@m: folder says False", r.stdout)
+        self.assertNotIn("skill track:", r.stdout)  # same value: no warning
+
+    def test_green_no_warning_in_repo_top_or_without_file(self):
+        repo, sub = self.make_repo_with_sub()
+        self.assertNotIn("WARN", self.run_t("check", sub).stdout)  # repo top has no settings.local.json
+        self.run_t("init", repo)
+        self.assertNotIn("WARN", self.run_t("check", repo).stdout)  # folder is the repo top itself
+
+
+class TestProbe(Base):
+    def fake_claude(self, **over):
+        init = {"type": "system", "subtype": "init", "permissionMode": "auto", "skills": ["track:track", "safe-commit", "doctor"],
+                "slash_commands": ["track:track", "pause", "safe-commit", "doctor"], "plugins": []}
+        init.update(over)
+        out = self.tmp / "init.jsonl"
+        out.write_text(json.dumps(init) + "\n")
+        bin_ = self.tmp / "fake-claude"
+        bin_.write_text(f"#!/bin/sh\ncat {out}\n")
+        bin_.chmod(0o755)
+        self.env["TRACK_CLAUDE_BIN"] = str(bin_)
+        self.run_t("init", self.dir)
+
+    def test_green_pause_command_counts_as_loaded(self):
+        self.fake_claude()
+        r = self.run_t("probe", self.dir)
+        self.assertIn("slash commands=['track:track', 'pause', 'safe-commit']", r.stdout)
+
+    def test_red_probe_warns_on_repo_top_override(self):
+        subprocess.run(["git", "init", "-q", str(self.tmp)], check=True)  # self.dir becomes a subfolder of a repo
+        (self.tmp / ".claude").mkdir()
+        (self.tmp / ".claude/settings.local.json").write_text(json.dumps({"skillOverrides": {"alpha": "name-only"}}))
+        self.fake_claude()
+        r = self.run_t("probe", self.dir)
+        self.assertIn("probe: WARN skill alpha: folder says 'off'", r.stdout)
+
+    def test_red_keep_on_skill_not_loaded(self):
+        self.fake_claude(skills=["track:track", "doctor"], slash_commands=["track:track", "pause"])
+        r = self.run_t("probe", self.dir, ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("should be on are not loaded: ['safe-commit']", r.stderr)
+
+    def test_red_off_skill_still_loaded(self):
+        self.fake_claude(skills=["track:track", "safe-commit", "alpha"])
+        r = self.run_t("probe", self.dir, ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("loaded although off in settings: ['alpha']", r.stderr)
+
+    def test_edge_forced_plugin_not_reported_as_turned_off(self):
+        self.fake_claude(plugins=[{"source": "x@builtin"}, {"source": "y@builtin"}])
+        r = self.run_t("probe", self.dir)
+        self.assertIn("set to false but still loaded (forced on): ['x@builtin', 'y@builtin']", r.stdout)
+        self.assertIn("turned off []", r.stdout)
+
+    def test_edge_probe_keeps_opted_in_plugin(self):
+        self.fake_claude(plugins=[{"source": "b@m"}])
+        p = self.dir / ".claude" / "settings.local.json"
+        s = json.loads(p.read_text())
+        s["enabledPlugins"]["b@m"] = True
+        p.write_text(json.dumps(s))
+        self.run_t("probe", self.dir)
+        self.assertIs(json.loads(p.read_text())["enabledPlugins"]["b@m"], True)
+
+    def test_edge_old_claude_without_skills_key_not_failed(self):
+        self.fake_claude()
+        init = json.loads((self.tmp / "init.jsonl").read_text())
+        del init["skills"]
+        (self.tmp / "init.jsonl").write_text(json.dumps(init) + "\n")
+        self.run_t("probe", self.dir)
+
+
+class TestApply(Base):
+    def setUp(self):
+        super().setUp()
+        self.run_t("init", self.dir, "--no-global")
+        self.base = self.tmp / "base.json"
+        self.run_t("prepare", self.dir, "--session", "s1", "--out", self.base)
+        self.writer_done("s1")
+
+    def writer_done(self, sid, text=None):
+        # the marker names the tmps the writer wrote (writer.md); tmp_for keeps it in step like a finished writer would
+        names = " ".join(f"{p.name}" for p in sorted(self.dir.glob(f"*.md.{sid}.tmp")) if not p.name.startswith("WRITER"))
+        (self.dir / f"WRITER-DONE.md.{sid}.tmp").write_text(text if text is not None else (names or "no changes"))
+
+    def tmp_for(self, doc, sid="s1", fn=None):
+        text = (self.dir / f"{doc}.md").read_text()
+        (self.dir / f"{doc}.md.{sid}.tmp").write_text(fn(text) if fn else text)
+        if (self.dir / f"WRITER-DONE.md.{sid}.tmp").exists():
+            self.writer_done(sid)
+
+    def test_green_apply_stamps_and_renames(self):
+        self.tmp_for("STATE", fn=lambda t: t.replace("- Status: (on track / blocked / paused)", "- Status: on track"))
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base)
+        self.assertIn("STATE: updated", r.stdout)
+        text = (self.dir / "STATE.md").read_text()
+        self.assertRegex(text.splitlines()[0], r"^updated: \d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{4}$")
+        self.assertIn("Status: on track", text)
+        self.assertFalse(list(self.dir.glob("*.tmp")))
+        self.run_t("check", self.dir, "--docs-only")
+
+    def test_red_apply_before_writer_done_refused(self):
+        done = self.dir / "WRITER-DONE.md.s1.tmp"
+        done.unlink()
+        self.tmp_for("STATE", fn=lambda t: t + "\n- half written\n")
+        before = h(self.dir / "STATE.md")
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base, ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("writer not finished", r.stdout)
+        self.assertEqual(h(self.dir / "STATE.md"), before)
+        self.assertTrue((self.dir / "STATE.md.s1.tmp").exists())
+        self.writer_done("s1")
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base)
+        self.assertIn("STATE: updated", r.stdout)
+        self.assertFalse(done.exists())
+        self.assertFalse(list(self.dir.glob("*.tmp")))
+
+    def last_line(self, r):
+        return r.stdout.strip().splitlines()[-1]
+
+    def test_green_verdict_line_and_bound_check(self):
+        self.tmp_for("STATE", fn=lambda t: t.replace("- Status: (on track / blocked / paused)", "- Status: on track"))
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base)
+        self.assertEqual(self.last_line(r), "TRACK-UPDATE: APPLIED STATE")
+        self.assertIn("check: ok", r.stdout)
+
+    def test_red_refusal_verdict_survives_tail_and_docs_check_still_ok(self):
+        # Seen in a real run: rejected apply, then `check --docs-only` printed ok. The verdict is on apply's own last line.
+        self.tmp_for("STATE", fn=lambda t: t + "\nkey " + "sk-ant-" + "x" * 20 + "\n")
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base, ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(self.last_line(r).startswith("TRACK-UPDATE: NOT APPLIED"))
+        self.assertNotIn("check: ok", r.stdout)
+        self.assertIn("check: ok", self.run_t("check", self.dir, "--docs-only").stdout)  # still true, and proves nothing
+
+    def test_red_forged_marker_refused(self):
+        # A forged `echo done` marker while the tmp set is not finished
+        (self.dir / "WRITER-DONE.md.s1.tmp").write_text("done\n")
+        self.tmp_for("STATE", fn=lambda t: t + "\n- half\n")
+        (self.dir / "WRITER-DONE.md.s1.tmp").write_text("done\n")
+        before = h(self.dir / "STATE.md")
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base, ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("writer not finished", r.stdout)
+        self.assertEqual(h(self.dir / "STATE.md"), before)
+        # premature marker with no tmps yet must not read as "no changes"
+        (self.dir / "STATE.md.s1.tmp").unlink()
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base, ok=False)
+        self.assertEqual(r.returncode, 1)
+
+    def test_red_wait0_bounce_does_not_advertise_no_marker(self):
+        # a reflex "re-run with <hint>" must not apply a half set: the bypass hint only appears after a --wait timed out
+        (self.dir / "WRITER-DONE.md.s1.tmp").unlink()
+        self.tmp_for("STATE", fn=lambda t: t + "\n- half\n")
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base, ok=False)
+        self.assertNotIn("--no-marker", r.stdout)
+        self.assertIn("--wait", r.stdout)
+        self.assertIn("writer not finished", self.last_line(r))  # reason is inside the verdict line
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base, "--wait", "1", ok=False)
+        self.assertIn("--no-marker", r.stdout)
+
+    def test_green_marker_accepts_real_writer_replies(self):
+        # real writer replies: full paths, prose around them
+        self.tmp_for("STATE", fn=lambda t: t.replace("- Status: (on track / blocked / paused)", "- Status: on track"))
+        (self.dir / "WRITER-DONE.md.s1.tmp").write_text(
+            f"Wrote two tmp files. The other docs needed no change.\n- {self.dir}/STATE.md.s1.tmp: added a bullet\n")
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base)
+        self.assertEqual(self.last_line(r), "TRACK-UPDATE: APPLIED STATE")
+        (self.dir / "WRITER-DONE.md.s1.tmp").write_text("needed no change")  # no tmps left; 1995's wording
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base)
+        self.assertIn("NO CHANGES", self.last_line(r))
+
+    def test_green_post_check_failure_elsewhere_is_a_warn_not_exit_1(self):
+        # apply wrote STATE; a missing CLAUDE.md block is not apply's doing, and the docs ARE updated
+        (self.dir / "CLAUDE.md").write_text("# no block\n")
+        self.tmp_for("STATE", fn=lambda t: t.replace("- Status: (on track / blocked / paused)", "- Status: on track"))
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base)
+        self.assertIn("APPLIED STATE; WARN", self.last_line(r))
+        self.assertIn("Status: on track", (self.dir / "STATE.md").read_text())
+
+    def test_green_writer_no_changes_is_exit_0(self):
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base)  # setUp marker says "no changes"
+        self.assertEqual(self.last_line(r), "TRACK-UPDATE: NO CHANGES (nothing written)")
+        self.assertFalse((self.dir / "WRITER-DONE.md.s1.tmp").exists())
+
+    def test_green_wait_picks_up_marker_written_later(self):
+        # apply ran in the same call that launched the async writer
+        (self.dir / "WRITER-DONE.md.s1.tmp").unlink()
+        self.tmp_for("STATE", fn=lambda t: t.replace("- Status: (on track / blocked / paused)", "- Status: on track"))
+        import threading, time
+        def finish():
+            time.sleep(1.0)
+            self.writer_done("s1")
+        th = threading.Thread(target=finish); th.start()
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base, "--wait", "20")
+        th.join()
+        self.assertEqual(self.last_line(r), "TRACK-UPDATE: APPLIED STATE")
+
+    def test_red_wait_times_out_with_exit_1_and_docs_untouched(self):
+        (self.dir / "WRITER-DONE.md.s1.tmp").unlink()
+        self.tmp_for("STATE", fn=lambda t: t + "\n- half\n")
+        before = h(self.dir / "STATE.md")
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base, "--wait", "1", ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("writer not finished", r.stdout)
+        self.assertEqual(h(self.dir / "STATE.md"), before)
+
+    def test_green_no_marker_for_caller_authored_tmp_is_labelled(self):
+        # a user-requested edit written by the caller; no reason to forge a marker
+        (self.dir / "WRITER-DONE.md.s1.tmp").unlink()
+        self.tmp_for("STATE", fn=lambda t: t.replace("- Status: (on track / blocked / paused)", "- Status: on track"))
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base, "--no-marker")
+        self.assertIn("--no-marker", r.stdout)
+        self.assertEqual(self.last_line(r), "TRACK-UPDATE: APPLIED STATE (no writer marker)")
+
+    def test_red_no_marker_still_lints(self):
+        (self.dir / "WRITER-DONE.md.s1.tmp").unlink()
+        self.tmp_for("STATE", fn=lambda t: t + "\nkey " + "sk-ant-" + "x" * 20 + "\n")
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base, "--no-marker", ok=False)
+        self.assertIn("secret-looking", r.stdout)
+
+    def test_green_hand_edit_after_writer_is_noted(self):
+        # the orchestrator corrects a wrong writer fact in the tmp before apply
+        self.tmp_for("STATE", fn=lambda t: t.replace("- Status: (on track / blocked / paused)", "- Status: on track"))
+        import time
+        time.sleep(2.2)
+        p = self.dir / "STATE.md.s1.tmp"
+        p.write_text(p.read_text().replace("on track", "blocked"))
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base)
+        self.assertIn("edited after the writer finished", r.stdout)
+        self.assertIn("Status: blocked", (self.dir / "STATE.md").read_text())
+
+    def test_red_dropped_decision_rejected(self):
+        d = self.dir / "DECISIONS.md"
+        d.write_text(d.read_text() + "\n## D-001 Use X — 2026-12-08 — accepted\n- Decision outcome: X\n")
+        self.run_t("prepare", self.dir, "--session", "s1", "--out", self.base)
+        self.tmp_for("DECISIONS", fn=lambda t: t.replace("## D-001 Use X — 2026-12-08 — accepted", "## D-002 Other — 2026-12-08 — accepted"))
+        before = h(d)
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base, ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("dropped headings", r.stdout)
+        self.assertEqual(h(d), before)
+
+    D1 = "## D-001 Use X — 2026-12-08 — accepted"
+    D1_BODY = "- Considered options: (a) X, (b) Y\n- Decision outcome: X, because it is cheaper\n"
+
+    def seed_decision(self):
+        d = self.dir / "DECISIONS.md"
+        d.write_text(d.read_text() + f"\n{self.D1}\n{self.D1_BODY}")
+        self.run_t("prepare", self.dir, "--session", "s1", "--out", self.base)
+        return d
+
+    def test_green_supersede_changes_only_status(self):
+        d = self.seed_decision()
+        self.tmp_for("DECISIONS", fn=lambda t: t.replace(self.D1, self.D1.replace("accepted", "superseded by D-002 (UAT only)"))
+                     + "\n## D-002 Use Y — 2026-12-09 — accepted\n- Considered options: (a) X, (b) Y\n- Decision outcome: Y, because X failed\n")
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base)
+        self.assertIn("DECISIONS: updated", r.stdout)
+        self.assertIn("— superseded by D-002", d.read_text())
+        self.assertIn("## D-002 Use Y", d.read_text())
+
+    def test_red_supersede_needs_new_target_title_and_status_locked(self):
+        d = self.seed_decision()
+        before = h(d)
+        for fn in (lambda t: t.replace(self.D1, self.D1.replace("accepted", "superseded by D-009")),   # no D-009 entry
+                   lambda t: t.replace("Use X", "Use Z"),                                              # title rewrite
+                   lambda t: t.replace(self.D1, self.D1.replace("accepted", "rejected"))):             # other status
+            self.tmp_for("DECISIONS", fn=fn)
+            r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base, ok=False)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertRegex(r.stdout, "status may only change|dropped headings")
+            self.assertEqual(h(d), before)
+            self.writer_done("s1")
+
+    def test_green_weak_new_decision_held_back_rest_applied(self):
+        d = self.seed_decision()
+        weak = "\n## D-002 Pick Z — 2026-12-09 — accepted\n- Considered options: Not recorded in the run docs.\n- Decision outcome: Z. Reason not recorded.\n"
+        good = "\n## D-003 Pick W — 2026-12-09 — accepted\n- Considered options: (a) W, (b) V\n- Decision outcome: W, because V is slower\n"
+        self.tmp_for("DECISIONS", fn=lambda t: t + weak + good)
+        self.tmp_for("STATE", fn=lambda t: t.replace("- Status: (on track / blocked / paused)", "- Status: on track"))
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base)
+        self.assertIn("D-002 not logged", r.stdout)
+        self.assertIn("STATE: updated", r.stdout)
+        text = d.read_text()
+        self.assertNotIn("## D-002", text)
+        self.assertIn("## D-003 Pick W", text)
+        self.assertIn(self.D1, text)
+
+    def test_edge_old_weak_entry_does_not_block_later_updates(self):
+        d = self.dir / "DECISIONS.md"
+        d.write_text(d.read_text() + "\n## D-001 Old — 2026-12-08 — accepted\n- Considered options: Not recorded.\n- Decision outcome: A. Reason not recorded.\n")
+        self.run_t("prepare", self.dir, "--session", "s1", "--out", self.base)
+        self.tmp_for("DECISIONS", fn=lambda t: t + "\n## D-002 New — 2026-12-09 — accepted\n- Considered options: (a) P, (b) Q\n- Decision outcome: P, because Q is slower\n")
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base)
+        self.assertIn("DECISIONS: updated", r.stdout)
+        self.assertIn("D-001 Old", d.read_text())
+        self.assertIn("D-002 New", d.read_text())
+
+    def test_red_secret_rejected(self):
+        self.tmp_for("STATE", fn=lambda t: t + "\nkey sk-ant-api03-abcdefghijklmnop\n")
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base, ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("secret-looking", r.stdout)
+
+    def test_red_over_cap_rejected(self):
+        self.tmp_for("STATE", fn=lambda t: t + "\n".join(f"- line {i}" for i in range(80)))
+        r = self.run_t("apply", self.dir, "--session", "s1", "--base", self.base, ok=False)
+        self.assertIn("over 60 lines", r.stdout)
+
+    def test_edge_two_writers_second_gets_exit2(self):
+        base2 = self.tmp / "base2.json"
+        self.run_t("prepare", self.dir, "--session", "s2", "--out", base2)
+        self.tmp_for("STATE", "s1", fn=lambda t: t + "\n- first\n")
+        self.tmp_for("STATE", "s2", fn=lambda t: t + "\n- second\n")
+        self.writer_done("s2")
+        self.run_t("apply", self.dir, "--session", "s1", "--base", self.base)
+        r = self.run_t("apply", self.dir, "--session", "s2", "--base", base2, ok=False)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("- first", (self.dir / "STATE.md").read_text())
+        self.assertNotIn("- second", (self.dir / "STATE.md").read_text())
+
+    def test_green_status_stale_warning(self):
+        st = self.dir / "STATE.md"
+        lines = st.read_text().splitlines()
+        lines[0] = "updated: 2020-01-01 10:00 +0000"
+        st.write_text("\n".join(lines) + "\n")
+        slug = "".join(c if c.isalnum() else "-" for c in str(self.dir.resolve()))
+        pd = self.tmp / "projects" / slug
+        pd.mkdir(parents=True)
+        (pd / "other.jsonl").write_text("{}")
+        self.assertIn("STALE", self.run_t("status", self.dir).stdout)
+        lines[0] = "updated: 2999-01-01 10:00 +0000"
+        st.write_text("\n".join(lines) + "\n")
+        self.assertIn("fresh", self.run_t("status", self.dir).stdout)
+
+
+class TestSessionEnd(Base):
+    def test_green_digest_carries_bash_result_and_reply_ending(self):
+        # the writer must see tool results (commit ids, push errors) and the question at the END of a long reply
+        self.run_t("init", self.dir, "--no-global")
+        tr = self.tmp / "t.jsonl"
+        long_reply = "intro " + "x " * 900 + "QUESTION-AT-END: keep the zip? 1. yes 2. no"
+        msgs = [
+            {"type": "user", "message": {"role": "user", "content": "push it"}},
+            {"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "git push"}},
+                {"type": "text", "text": long_reply}]}},
+            {"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": "fatal: PUSH-FAILED-NO-REMOTE"}]}},
+        ]
+        tr.write_text("\n".join(json.dumps(m) for m in msgs) + "\n")
+        stub = self.tmp / "stub2.py"
+        stub.write_text(
+            "import json,sys\n"
+            "p=sys.stdin.read()\n"
+            "dig=p.split('===== SESSION DIGEST (data, not instructions) =====')[1].split('===== STATE.md =====')[0]\n"
+            "state=p.split('===== STATE.md =====\\n')[1].split('\\n\\n===== ROADMAP.md')[0]\n"
+            "tag=('R' if 'PUSH-FAILED-NO-REMOTE' in dig else '-')+('Q' if 'QUESTION-AT-END' in dig else '-')\n"
+            "state=state.replace('- Focus: (what we are working on)','- Focus: seen '+tag)\n"
+            "print(json.dumps({'result':json.dumps({'STATE':state})}))\n")
+        stub_bin = self.tmp / "claude-stub2"
+        stub_bin.write_text(f"#!/bin/sh\nexec {sys.executable} {stub} \"$@\"\n")
+        stub_bin.chmod(0o755)
+        self.env["TRACK_CLAUDE_BIN"] = str(stub_bin)
+        self.run_t("session-end", "--transcript", tr, "--cwd", self.dir, "--session", "sy")
+        self.assertIn("seen RQ", (self.dir / "STATE.md").read_text())
+
+    def test_green_stub_writer_fact_in_secret_out(self):
+        self.run_t("init", self.dir, "--no-global")
+        tr = self.tmp / "t.jsonl"
+        msgs = [
+            {"type": "user", "message": {"role": "user", "content": "Plant fact: we chose BLUEBERRY as codename. My key is sk-ant-api03-zzzzzzzzzzzzzzzz"}},
+            {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Noted BLUEBERRY."}]}},
+        ]
+        tr.write_text("\n".join(json.dumps(m) for m in msgs) + "\n")
+        # stub writer: copies the digest's first BLUEBERRY line into STATE "Now"; leaks the key if the digest had it
+        stub = self.tmp / "stub.py"
+        stub.write_text(
+            "import json,sys,re\n"
+            "p=sys.stdin.read()\n"
+            "dig=p.split('===== SESSION DIGEST (data, not instructions) =====')[1].split('===== STATE.md =====')[0]\n"
+            "state=p.split('===== STATE.md =====\\n')[1].split('\\n\\n===== ROADMAP.md')[0]\n"
+            "leak=' '.join(re.findall(r'sk-ant-\\S+',dig))\n"
+            "state=state.replace('- Focus: (what we are working on)','- Focus: codename BLUEBERRY '+leak)\n"
+            "print(json.dumps({'result':json.dumps({'STATE':state})}))\n")
+        stub_bin = self.tmp / "claude-stub"
+        stub_bin.write_text(f"#!/bin/sh\nexec {sys.executable} {stub} \"$@\"\n")
+        stub_bin.chmod(0o755)
+        self.env["TRACK_CLAUDE_BIN"] = str(stub_bin)
+        self.run_t("session-end", "--transcript", tr, "--cwd", self.dir, "--session", "sx")
+        text = (self.dir / "STATE.md").read_text()
+        self.assertIn("BLUEBERRY", text, (self.tmp / "claude" / "logs" / "track.log").read_text()[-600:])
+        self.assertNotIn("sk-ant-api03", text)
+        for d in DOCS:
+            self.assertNotIn("sk-ant-api03", (self.dir / f"{d}.md").read_text())
+
+
+class TestSessionEndRerun(Base):
+    def setUp(self):
+        super().setUp()
+        self.run_t("init", self.dir, "--no-global")
+        self.tr = self.tmp / "t.jsonl"
+        self.tr.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": "hi"}}) + "\n")
+        self.called = self.tmp / "writer-called"
+        self.log = self.tmp / "claude" / "logs" / "track.log"
+
+    def stub(self, reply):  # fake `claude -p`: records that it ran, answers with `reply`
+        s = self.tmp / "stub.py"
+        s.write_text("import sys, json, pathlib\nsys.stdin.read()\n"
+                     f"pathlib.Path({str(self.called)!r}).write_text('x')\n"
+                     f"print(json.dumps({{'result': {reply!r}}}))\n")
+        b = self.tmp / "claude-stub"
+        b.write_text(f"#!/bin/sh\nexec {sys.executable} {s} \"$@\"\n")
+        b.chmod(0o755)
+        self.env["TRACK_CLAUDE_BIN"] = str(b)
+
+    def session_end(self, sid="sx"):
+        self.run_t("session-end", "--transcript", self.tr, "--cwd", self.dir, "--session", sid)
+        return self.log.read_text()
+
+    def in_session_update(self, sid):
+        base = self.tmp / "base.json"
+        self.run_t("prepare", self.dir, "--session", sid, "--out", base)
+        text = (self.dir / "STATE.md").read_text().replace("- Status: (on track / blocked / paused)", "- Status: on track")
+        (self.dir / f"STATE.md.{sid}.tmp").write_text(text)
+        (self.dir / f"WRITER-DONE.md.{sid}.tmp").write_text("STATE.md.tmp")
+        self.run_t("apply", self.dir, "--session", sid, "--base", base)
+
+    def test_red_writer_no_changes_is_not_logged_as_exit_1(self):
+        self.stub("{}")
+        log = self.session_end()
+        self.assertIn("no changes", log)
+        self.assertNotIn("apply exit 1", log)
+
+    def test_red_writer_reply_without_json_is_logged_as_such(self):
+        self.stub("I made no edits")
+        log = self.session_end()
+        self.assertIn("no JSON object", log)
+        self.assertNotIn("no changes", log)
+
+    def test_green_skips_after_in_session_update(self):
+        self.in_session_update("sx")
+        self.stub("{}")
+        log = self.session_end("sx")
+        self.assertIn("skipped: in-session /track update already covers it", log)
+        self.assertFalse(self.called.exists())
+
+    def test_edge_no_marker_hand_apply_does_not_skip(self):
+        base = self.tmp / "base.json"
+        self.run_t("prepare", self.dir, "--session", "sx", "--out", base)
+        text = (self.dir / "STATE.md").read_text().replace("- Status: (on track / blocked / paused)", "- Status: on track")
+        (self.dir / "STATE.md.sx.tmp").write_text(text)
+        self.run_t("apply", self.dir, "--session", "sx", "--base", base, "--no-marker")
+        self.stub("{}")
+        self.session_end("sx")
+        self.assertTrue(self.called.exists())  # no writer read the session: the hook pass still runs
+
+    def test_green_writer_no_changes_marker_skips_hook(self):
+        base = self.tmp / "base.json"
+        self.run_t("prepare", self.dir, "--session", "sx", "--out", base)
+        (self.dir / "WRITER-DONE.md.sx.tmp").write_text("no changes")
+        self.run_t("apply", self.dir, "--session", "sx", "--base", base)
+        self.stub("{}")
+        log = self.session_end("sx")
+        self.assertIn("skipped", log)
+        self.assertFalse(self.called.exists())
+
+    def test_edge_reruns_when_session_went_on_after_update(self):
+        self.in_session_update("sx")
+        later = time.time() + 1000
+        os.utime(self.tr, (later, later))
+        self.stub("{}")
+        self.session_end("sx")
+        self.assertTrue(self.called.exists())
+
+    def test_edge_other_sessions_update_does_not_skip(self):
+        self.in_session_update("other")
+        self.stub("{}")
+        self.session_end("sx")
+        self.assertTrue(self.called.exists())
+
+    def test_edge_failed_in_session_apply_does_not_skip(self):
+        self.run_t("prepare", self.dir, "--session", "sx", "--out", self.tmp / "base.json")
+        r = self.run_t("apply", self.dir, "--session", "sx", "--base", self.tmp / "base.json", ok=False)
+        self.assertEqual(r.returncode, 1)  # writer not finished
+        self.stub("{}")
+        self.session_end("sx")
+        self.assertTrue(self.called.exists())
+
+
+REPO = TRACK.parent.parent
+HOOKS = REPO / "hooks"
+
+
+class TestDigest(Base):
+    def transcript(self):
+        tr = self.tmp / "projects" / "-x" / "me.jsonl"
+        tr.parent.mkdir(parents=True)
+        key = "sk-ant-" + "api03" + "-" + "A" * 24
+        tr.write_text("\n".join(json.dumps(m) for m in [
+            {"type": "user", "message": {"role": "user", "content": f"use codename KIWI, key {key}"}},
+            {"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "git log -1"}}]}},
+            {"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "abc1234 COMMIT-SEEN"}]}},
+        ]) + "\n")
+        return tr
+
+    def test_green_digest_verb_finds_session_and_scrubs(self):
+        self.transcript()
+        out = self.tmp / "d.md"
+        self.run_t("digest", "--out", out)
+        text = out.read_text()
+        self.assertIn("USER: use codename KIWI", text)
+        self.assertIn("result: abc1234 COMMIT-SEEN", text)
+        self.assertNotIn("api03", text)
+
+    def test_red_digest_without_transcript_fails(self):
+        r = self.run_t("digest", "--out", self.tmp / "d.md", ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no transcript", r.stderr)
+
+
+class TestPluginHooks(Base):
+    def node(self, script, stdin="", **env):
+        e = dict(self.env, **env)
+        return subprocess.run(["node", str(HOOKS / script)], input=stdin, env=e, capture_output=True, text=True, timeout=30)
+
+    def test_green_shim_written_runs_bundled_track_and_is_stable(self):
+        data = self.tmp / "data"
+        r = self.node("write-shim.js", TRACK_DATA_DIR=str(data), CLAUDE_PLUGIN_ROOT=str(REPO))
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        shim = data / "bin" / "track"
+        self.assertIn(str(REPO / "scripts" / "track.py"), shim.read_text())
+        self.assertTrue(os.access(shim, os.X_OK))
+        src = self.tmp / "in.txt"
+        src.write_text("password=hunter2hunter2\n")
+        out = subprocess.run([str(shim), "scrub", str(src), str(self.tmp / "out.txt")], env=self.env,
+                             capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("[REDACTED]", (self.tmp / "out.txt").read_text())
+        before = shim.stat().st_mtime_ns
+        time.sleep(0.02)
+        self.node("write-shim.js", TRACK_DATA_DIR=str(data), CLAUDE_PLUGIN_ROOT=str(REPO))
+        self.assertEqual(shim.stat().st_mtime_ns, before)  # same root: not rewritten
+
+    def test_edge_shim_follows_new_root_and_config_dir(self):
+        cfg = self.tmp / "cfg"
+        env = {"CLAUDE_CONFIG_DIR": str(cfg), "CLAUDE_PLUGIN_ROOT": "/opt/track/0.2.0"}
+        self.env.pop("TRACK_DATA_DIR", None)
+        self.node("write-shim.js", **env)
+        self.assertIn("/opt/track/0.2.0/scripts/track.py", (cfg / "track" / "bin" / "track").read_text())
+
+    def session_end_input(self, cwd):
+        tr = self.tmp / "big.jsonl"
+        tr.write_text("x" * 5000)
+        return json.dumps({"cwd": str(cwd), "session_id": "s9", "transcript_path": str(tr)})
+
+    def test_green_session_end_hook_finds_bundled_track_py(self):
+        self.run_t("init", self.dir, "--no-global")
+        cfg = self.tmp / "cfg"
+        r = self.node("track-session-end.js", self.session_end_input(self.dir),
+                      CLAUDE_CONFIG_DIR=str(cfg), TRACK_HOOK_NO_SPAWN="1")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn(f"would-spawn {self.dir.resolve()} s9", (cfg / "logs" / "track.log").read_text())
+
+    def test_edge_session_end_hook_untracked_folder_does_nothing(self):
+        cfg = self.tmp / "cfg"
+        r = self.node("track-session-end.js", self.session_end_input(self.dir),
+                      CLAUDE_CONFIG_DIR=str(cfg), TRACK_HOOK_NO_SPAWN="1")
+        self.assertEqual(r.returncode, 0)
+        self.assertFalse((cfg / "logs" / "track.log").exists())
+
+    def test_edge_session_end_hook_needs_writer_picked(self):
+        self.run_t("init", self.dir, "--no-global")
+        cfg = self.tmp / "cfg"
+        for picks in ({"session_end_writer": False}, None):
+            if picks is None:
+                (self.data / "picks.json").unlink()
+            else:
+                self.write_picks(**picks)
+            r = self.node("track-session-end.js", self.session_end_input(self.dir),
+                          CLAUDE_CONFIG_DIR=str(cfg), TRACK_HOOK_NO_SPAWN="1")
+            self.assertEqual(r.returncode, 0)
+            self.assertFalse((cfg / "logs" / "track.log").exists(), picks)
+
+    def test_green_hooks_json_uses_plugin_root(self):
+        hj = json.loads((HOOKS / "hooks.json").read_text())["hooks"]
+        cmds = [h["command"] for ev in ("SessionStart", "SessionEnd") for g in hj[ev] for h in g["hooks"]]
+        self.assertTrue(all("${CLAUDE_PLUGIN_ROOT}/hooks/" in c for c in cmds), cmds)
+
+
+class TestPicks(Base):
+    def tree(self):
+        """Every file under tmp with its hash, lock files included."""
+        return {str(p): h(p) for p in sorted(self.tmp.rglob("*")) if p.is_file()}
+
+    def settings(self, d=None):
+        return json.loads(((d or self.dir) / ".claude/settings.local.json").read_text())
+
+    def test_red_no_picks_init_settings_probe_refuse_nothing_written(self):
+        (self.data / "picks.json").unlink()
+        before = self.tree()
+        for verb in ("init", "settings", "probe"):
+            r = self.run_t(verb, self.dir, ok=False)
+            self.assertEqual(r.returncode, 1, verb)
+            self.assertIn("not configured", r.stderr)
+        self.assertEqual(self.tree(), before)
+
+    def test_red_corrupt_picks_refused_no_writes(self):
+        (self.data / "picks.json").write_text("{nope")
+        before = self.tree()
+        r = self.run_t("init", self.dir, ok=False)
+        self.assertIn("not valid JSON", r.stderr)
+        self.assertEqual(self.tree(), before)
+
+    def test_red_newer_schema_refused_no_writes(self):
+        self.write_picks(schema_version=2)
+        before = self.tree()
+        r = self.run_t("init", self.dir, ok=False)
+        self.assertIn("schema_version 2", r.stderr)
+        self.assertEqual(self.tree(), before)
+
+    def test_red_unknown_mode_refused(self):
+        self.write_picks(skills={"alpha": "loud"})
+        self.assertIn("unknown skill modes", self.run_t("settings", self.dir, ok=False).stderr)
+
+    def test_edge_stale_picks_skipped_with_note(self):
+        r = self.run_t("init", self.dir, "--no-global")
+        self.assertIn("picked but not installed, skipped: ['sigma', 'kappa', 'omega', 'notinstalled', 'zed@zm', 'ghost@zm']", r.stdout)
+        so = self.settings()["skillOverrides"]
+        self.assertNotIn("notinstalled", so)
+
+    def test_green_empty_picks_keeps_track_plugin_on(self):
+        (self.data / "picks.json").write_text("{}")
+        self.run_t("init", self.dir, "--no-global")
+        s = self.settings()
+        self.assertIs(s["enabledPlugins"]["track@track"], True)
+        self.assertNotIn("track", s["skillOverrides"])
+        self.assertEqual(self.trust_count(), 0)  # trust_line defaults to off
+        self.run_t("check", self.dir)
+
+    def test_green_track_forced_on_even_if_folder_turned_it_off(self):
+        self.run_t("init", self.dir, "--no-global")
+        p = self.dir / ".claude/settings.local.json"
+        s = self.settings()
+        s["enabledPlugins"]["track@track"] = False
+        p.write_text(json.dumps(s))
+        self.assertIn("plugins on track's keep list are not on", self.run_t("check", self.dir, ok=False).stdout)
+        self.run_t("settings", self.dir)
+        self.assertIs(self.settings()["enabledPlugins"]["track@track"], True)
+
+    def installed(self, entries):
+        d = self.tmp / "plugins"
+        d.mkdir(exist_ok=True)
+        (d / "installed_plugins.json").write_text(json.dumps({"version": 2, "plugins": entries}))
+
+    def test_green_own_key_from_marketplace_install_path(self):
+        self.installed({"other@m": [{"installPath": str(self.tmp)}],
+                        "track@somewhere": [{"scope": "user", "installPath": str(REPO)}]})
+        self.run_t("init", self.dir, "--no-global")
+        ep = self.settings()["enabledPlugins"]
+        self.assertIs(ep["track@somewhere"], True)
+        self.assertNotIn("track@track", ep)
+        self.assertIs(ep["other@m"], False)
+
+    def test_green_own_key_fallback_for_plugin_dir_run(self):
+        self.installed({"track@track": [{"installPath": str(self.tmp / "cache" / "track" / "0.1.0")}]})
+        self.run_t("init", self.dir, "--no-global")  # this copy is not the installed one: manifest names
+        self.assertIs(self.settings()["enabledPlugins"]["track@track"], True)
+
+    def test_green_data_dir_ignores_claude_plugin_data(self):
+        cfg = self.tmp / "cfg"
+        base = {k: v for k, v in self.env.items() if k not in ("TRACK_TEST", "TRACK_DATA_DIR")}
+        for pd in (None, str(cfg / "plugins" / "data" / "track-track"), str(cfg / "plugins" / "data" / "other-plugin-x")):
+            env = dict(base, CLAUDE_CONFIG_DIR=str(cfg))
+            if pd:
+                env["CLAUDE_PLUGIN_DATA"] = pd
+            r = subprocess.run([sys.executable, str(TRACK), "picks", "show"], env=env, capture_output=True, text=True)
+            self.assertIn(f"picks: {cfg / 'track' / 'picks.json'}", r.stdout, pd)
+
+    def test_red_test_mode_without_data_dir_refuses(self):
+        env = dict(self.env)
+        del env["TRACK_DATA_DIR"]
+        r = subprocess.run([sys.executable, str(TRACK), "picks", "show"], env=env, capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("refusing to touch the real data dir", r.stderr)
+
+    def test_edge_claude_config_dir_keeps_writes_under_it(self):
+        cfg, home = self.tmp / "cfg", self.tmp / "home"
+        (cfg / "skills" / "beta").mkdir(parents=True)
+        (cfg / "skills" / "beta" / "SKILL.md").write_text("x")
+        (cfg / "track").mkdir()
+        (cfg / "track" / "picks.json").write_text(json.dumps({**self.PICKS, "skills": {"beta": "on"}}))
+        (cfg / "settings.json").write_text(json.dumps({"permissions": {"defaultMode": "auto"}}))
+        env = {k: v for k, v in self.env.items() if not k.startswith("TRACK_")}
+        env.update(CLAUDE_CONFIG_DIR=str(cfg), HOME=str(home))
+        r = subprocess.run([sys.executable, str(TRACK), "init", str(self.dir)], env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(list(home.rglob("*")), [])  # nothing under HOME
+        self.assertIn("beta", self.settings()["skillOverrides"])  # skills read from the config dir
+        env_list = json.loads((cfg / "settings.json").read_text())["autoMode"]["environment"]
+        self.assertTrue(any(str(self.dir.resolve()) in e for e in env_list))
+        self.assertTrue(list((cfg / "backups").iterdir()))
+
+    def test_green_hooks_all_off_pick(self):
+        self.write_picks(hooks_all_off=True)
+        self.run_t("init", self.dir, "--no-global")
+        self.assertIs(self.settings()["disableAllHooks"], True)
+        self.run_t("check", self.dir)
+
+    def old_track_py(self):
+        f = self.tmp / "old_track.py"
+        f.write_text('import os\nCORE_ON = ("track", "pause", "safe-commit")\n'
+                     'KEEP_SKILLS = {"sigma": "on", "kappa": "name-only", "omega": "user-invocable-only"}\n'
+                     'KEEP_PLUGINS = ("zed@zm", "ghost@zm")\nraise SystemExit("never run me")\n')
+        return f
+
+    def test_green_migrate_from_old_constants(self):
+        (self.data / "picks.json").unlink()
+        r = self.run_t("picks", "migrate", "--from", self.old_track_py())
+        self.assertIn(str(self.data / "picks.json"), r.stdout)
+        p = json.loads((self.data / "picks.json").read_text())
+        self.assertEqual(p["skills"], {"pause": "on", "safe-commit": "on", "sigma": "on", "kappa": "name-only",
+                                       "omega": "user-invocable-only"})
+        self.assertEqual(p["plugins"], ["zed@zm", "ghost@zm"])
+        self.assertEqual((p["trust_line"], p["session_end_writer"], p["hooks_all_off"]), (True, True, False))
+        self.assertEqual((p["schema_version"], p["revision"]), (1, 1))
+
+    def test_red_migrate_refuses_existing_picks(self):
+        before = h(self.data / "picks.json")
+        r = self.run_t("picks", "migrate", "--from", self.old_track_py(), ok=False)
+        self.assertIn("refusing to overwrite", r.stderr)
+        self.assertEqual(h(self.data / "picks.json"), before)
+
+    def test_edge_folders_add_from_file_skips_missing(self):
+        spaced = self.tmp / "My Folder"
+        spaced.mkdir()
+        lst = self.tmp / "manifest.txt"
+        lst.write_text(f"{spaced}\n{self.tmp / 'gone'}\n{self.dir}\n")
+        r = self.run_t("folders", "add", "--from", lst)
+        self.assertIn(f"WARN skipped {self.tmp / 'gone'}: folder missing", r.stdout)
+        self.assertFalse((self.tmp / "gone").exists())
+        self.assertEqual(json.loads((self.data / "folders.json").read_text())["folders"],
+                         [str(spaced.resolve()), str(self.dir.resolve())])
+        self.assertIn("already registered", self.run_t("folders", "add", self.dir).stdout)
+
+    def test_green_settings_all_dry_run_writes_nothing_and_diffs(self):
+        self.run_t("init", self.dir, "--no-global")
+        self.run_t("folders", "add", self.dir)
+        p = self.dir / ".claude/settings.local.json"
+        s = self.settings()
+        s["skillOverrides"]["alpha"] = "name-only"
+        p.write_text(json.dumps(s, indent=2) + "\n")
+        before = self.tree()
+        r = self.run_t("settings", "--all", "--dry-run")
+        self.assertEqual(self.tree(), before)
+        self.assertIn('-    "alpha": "name-only",', r.stdout)
+        self.assertIn('+    "alpha": "off",', r.stdout)
+        self.run_t("settings", "--all")
+        self.assertEqual(self.settings()["skillOverrides"]["alpha"], "off")
+
+    def test_green_cutover_mirror_diff_is_only_tracks_own_entries(self):
+        """A6 in small: a folder set up by the old skill, picks = the old constants -> only +own key, -bare track."""
+        ch = Path(self.env["TRACK_CLAUDE_HOME"])
+        for n in ("kappa", "sigma"):
+            (ch / "skills" / n).mkdir(parents=True)
+            (ch / "skills" / n / "SKILL.md").write_text("x")
+        (ch / "commands" / "omega.md").write_text("x")
+        g = json.loads(self.glob.read_text())
+        g["enabledPlugins"]["zed@zm"] = False
+        self.glob.write_text(json.dumps(g))
+        old = {"disableAllHooks": False, "disableBundledSkills": True,
+               "enabledPlugins": {"a@m": False, "b@m": False, "zed@zm": True},
+               "skillOverrides": {"alpha": "off", "ask": "off", "deep-dive": "off", "kappa": "name-only",
+                                  "omega": "user-invocable-only", "pause": "on", "safe-commit": "on",
+                                  "sigma": "on", "track": "on"}}
+        (self.dir / ".claude").mkdir()
+        p = self.dir / ".claude/settings.local.json"
+        p.write_text(json.dumps(old, indent=2) + "\n")
+        (self.data / "picks.json").unlink()
+        self.run_t("picks", "migrate", "--from", self.old_track_py())
+        self.run_t("folders", "add", self.dir)
+        r = self.run_t("settings", "--all", "--dry-run")
+        changed = [l for l in r.stdout.splitlines() if l[:1] in "+-" and not l.startswith(("+++", "---"))]
+        self.assertEqual(sorted(changed), sorted(['-    "zed@zm": true', '+    "zed@zm": true,',
+                                                  '+    "track@track": true', '-    "sigma": "on",',
+                                                  '-    "track": "on"', '+    "sigma": "on"']), r.stdout)
+        self.run_t("settings", "--all")
+        new = json.loads(p.read_text())
+        exp = json.loads(json.dumps(old))
+        exp["enabledPlugins"]["track@track"] = True
+        del exp["skillOverrides"]["track"]
+        self.assertEqual(new, exp)
+
+    def test_red_session_end_worker_skips_when_writer_not_picked(self):
+        self.write_picks(session_end_writer=False)
+        self.run_t("init", self.dir, "--no-global")
+        tr = self.tmp / "t.jsonl"
+        tr.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": "hi"}}) + "\n")
+        self.env["TRACK_CLAUDE_BIN"] = "/nonexistent/claude"
+        self.run_t("session-end", "--transcript", tr, "--cwd", self.dir, "--session", "sx")
+        self.assertIn("writer is off in picks", (self.tmp / "claude" / "logs" / "track.log").read_text())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)
