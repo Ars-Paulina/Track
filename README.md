@@ -5,6 +5,7 @@ A Claude Code plugin that keeps six short project tracking docs current, and let
 ## What it does
 
 - `/track init [dir]` creates `STATE.md`, `ROADMAP.md`, `ARCHITECTURE.md`, `RESEARCH.md`, `CHANGELOG.md` and `DECISIONS.md` from templates, adds a short block to `CLAUDE.md`, and writes a quiet `.claude/settings.local.json` for that folder: everything off except what you picked.
+- The first `/track init` opens a picker in your browser (on 127.0.0.1, for this machine only) that lists your skills, plugins and hooks. Pick what stays on and press Save. `/track pick` opens it again later.
 - `/track update` refreshes the docs from the current session.
 - `/track` alone shows where the project stands and warns when `STATE.md` is older than the last session.
 

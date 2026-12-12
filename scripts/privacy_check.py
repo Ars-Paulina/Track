@@ -3,7 +3,9 @@
 
   scan --commit SHA        scan everything reachable from SHA (exit 0 clean, 1 hit or error)
   build-patterns [--out F] write the personal-terms file from this machine (never committed)
-  export-main --from REF   build an orphan `main` (no parents) from an allowlist of public paths
+  export-main --from REF [--parent SHA]
+                           build `main` from an allowlist of public paths: with no parent only for the
+                           first export (no public main yet); afterwards on top of the public main SHA
 
 What `scan` checks, for every commit reachable from SHA (the exact commit being pushed):
   replace    any refs/replace/* ref fails; every git call runs with GIT_NO_REPLACE_OBJECTS=1
@@ -211,6 +213,38 @@ def gitleaks(blobs, messages, terms_re):
     return sorted(out)
 
 
+def entry_problem(path, kind):
+    """Why a tree entry may not be public (a short reason), or None. The allowlist rules of `scan`."""
+    if kind not in ("tree", "blob"):
+        return f"{kind} entries are not allowed"
+    if kind == "tree":
+        return None if path in PUBLIC_DIRS else "not a folder of the public plugin files"
+    if not PUBLIC.fullmatch(path):
+        return "not one of the public plugin files"
+    name = path.rsplit("/", 1)[-1]
+    if name in LOCAL_ONLY and "/" not in path or path.startswith(LOCAL_ONLY_DIRS):
+        return "a local-only file"
+    return None
+
+
+def history_problems(sha):
+    """(commit, path, reason) for every entry, in every commit reachable from `sha`, that the allowlist refuses."""
+    out, seen = [], set()
+    for c in git("rev-list", sha).split():
+        for entry in git("ls-tree", "-r", "-t", "-z", "--full-tree", c).split("\x00"):
+            if not entry:
+                continue
+            info, path = entry.split("\t", 1)
+            kind = info.split()[1]
+            if (path, kind) in seen:
+                continue
+            seen.add((path, kind))
+            why = entry_problem(path, kind)
+            if why:
+                out.append((c, path, why))
+    return out
+
+
 def scan(commit):
     """List of finding strings for everything reachable from `commit`."""
     terms_re = term_rule(load_terms())
@@ -250,18 +284,19 @@ def scan(commit):
                 continue
             seen.add((path, kind))
             shown = redact(path, terms_re)
+            why = entry_problem(path, kind)
             if kind not in ("tree", "blob"):
-                out.append(f"path: {shown}: {kind} entries are not allowed")
+                out.append(f"path: {shown}: {why}")
                 continue
             if path not in paths:
                 paths.add(path)
                 out += [f"path: {shown}: {r} {short(v)}" for r, v in detect(path, terms_re)]
             if kind == "tree":
-                if path not in PUBLIC_DIRS:
-                    out.append(f"allowlist: {shown}/: not a folder of the public plugin files")
+                if why:
+                    out.append(f"allowlist: {shown}/: {why}")
                 continue
-            if not PUBLIC.fullmatch(path):
-                out.append(f"allowlist: {shown}: not one of the public plugin files")
+            if why == "not one of the public plugin files":
+                out.append(f"allowlist: {shown}: {why}")
             name = path.rsplit("/", 1)[-1]
             if name in LOCAL_ONLY and "/" not in path or path.startswith(LOCAL_ONLY_DIRS):
                 out.append(f"ignored: {shown} is a local-only file")
@@ -393,10 +428,39 @@ def cmd_build_patterns(a):
     return 0
 
 
+def public_main():
+    """The sha of refs/heads/main on origin ("" when origin has no main yet), read with ls-remote (read-only).
+    None when there is no origin remote. A failed read is an error, never "no main"."""
+    if git("remote", "get-url", "origin", check=False).strip() == "":
+        return None
+    for line in git("ls-remote", "origin", "refs/heads/main").splitlines():  # the pattern also matches */refs/heads/main
+        parts = line.split("\t")
+        if len(parts) == 2 and parts[1] == "refs/heads/main":
+            return parts[0]
+    return ""
+
+
 def cmd_export_main(a):
-    """Orphan `main` from the public paths of REF, built in a temp index: the working tree and REF are untouched."""
+    """`main` from the public paths of REF, built in a temp index: the working tree and REF are untouched.
+    No --parent: an orphan commit, only while origin has no main. --parent SHA: one commit on top of SHA,
+    which must be origin's main and have only allowlisted paths in its whole history."""
     if git("rev-parse", "--verify", "--quiet", "refs/heads/main", check=False).strip():
         print("export-main: refs/heads/main exists; refusing to replace it")
+        return 1
+    remote = public_main()
+    parent = None
+    if a.parent:
+        parent = git("rev-parse", "--verify", f"{a.parent}^{{commit}}").strip()
+        if not remote or parent != remote:
+            print(f"export-main: --parent {parent[:12]} is not origin's main ({(remote or 'none')[:12]}); refusing")
+            return 1
+        bad = history_problems(parent)
+        if bad:
+            print(f"export-main: the parent's history has {len(bad)} non-public path(s); refusing")
+            return 1
+    elif remote:
+        print(f"export-main: origin already has a main ({remote[:12]}); public history only grows: "
+              f"use --parent {remote[:12]}")
         return 1
     src = git("rev-parse", "--verify", f"{a.ref}^{{commit}}").strip()
     rows = [e for e in git("ls-tree", "-r", "-z", "--full-tree", src).split("\x00") if e]
@@ -423,13 +487,17 @@ def cmd_export_main(a):
         idx.unlink(missing_ok=True)
     env_id = dict(os.environ, GIT_AUTHOR_NAME=IDENTITY[0], GIT_AUTHOR_EMAIL=IDENTITY[1],
                   GIT_COMMITTER_NAME=IDENTITY[0], GIT_COMMITTER_EMAIL=IDENTITY[1])
-    commit = subprocess.run(["git", "commit-tree", tree, "-m", a.message], env=env_id, check=True,
-                            capture_output=True, text=True).stdout.strip()
-    if git("rev-list", "--parents", "-n1", commit).split()[1:]:
-        print("export-main: commit has parents; refusing")
+    if parent and git("rev-parse", f"{parent}^{{tree}}").strip() == tree:
+        print("export-main: nothing new: the public files equal the parent's; refusing")
+        return 1
+    commit = subprocess.run(["git", "commit-tree", tree, *(["-p", parent] if parent else []), "-m", a.message],
+                            env=env_id, check=True, capture_output=True, text=True).stdout.strip()
+    if git("rev-list", "--parents", "-n1", commit).split()[1:] != ([parent] if parent else []):
+        print("export-main: commit parents are not as asked; refusing")
         return 1
     git("update-ref", "refs/heads/main", commit, "")
-    print(f"export-main: main = {commit} ({len(keep)} files, no parents)")
+    print(f"export-main: main = {commit} ({len(keep)} files, "
+          + (f"parent {parent})" if parent else "no parents)"))
     return 0
 
 
@@ -440,7 +508,9 @@ def main():
     p = sp.add_parser("build-patterns"); p.add_argument("--out")
     p.add_argument("--approve-stop", action="append", metavar="NAME"); p.set_defaults(fn=cmd_build_patterns)
     p = sp.add_parser("export-main"); p.add_argument("--from", dest="ref", required=True)
-    p.add_argument("--message", default="track plugin"); p.set_defaults(fn=cmd_export_main)
+    p.add_argument("--message", default="track plugin")
+    p.add_argument("--parent", help="origin's current main: the new commit goes on top of it")
+    p.set_defaults(fn=cmd_export_main)
     a = ap.parse_args()
     try:
         sys.exit(a.fn(a))

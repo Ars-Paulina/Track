@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Self-check for track.py. Run: python3 scripts/test_track.py"""
-import hashlib, json, os, subprocess, sys, tempfile, time, unittest
+import hashlib, json, os, re, socket, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 
 TRACK = Path(__file__).resolve().parent / "track.py"
 DOCS = ["STATE", "ROADMAP", "ARCHITECTURE", "RESEARCH", "CHANGELOG", "DECISIONS"]
+GITIGNORE = [".track.lock", "*.md.*.tmp", ".claude/settings.local.json", ".claude/settings.local.json.bak"]
 
 
 def h(p):
@@ -41,7 +42,9 @@ class Base(unittest.TestCase):
         self.env = dict(env, HOME=str(self.tmp / "home"), TRACK_TEST="1", TRACK_GLOBAL_SETTINGS=str(self.glob),
                         TRACK_BACKUP_DIR=str(self.tmp / "backups"), TRACK_CLAUDE_HOME=str(ch),
                         TRACK_DATA_DIR=str(self.data),
-                        TRACK_PROJECTS_DIR=str(self.tmp / "projects"), CLAUDE_CODE_SESSION_ID="me")
+                        TRACK_PROJECTS_DIR=str(self.tmp / "projects"), CLAUDE_CODE_SESSION_ID="me",
+                        TRACK_PICK_TIMEOUT="2", TRACK_NO_BROWSER="1",
+                        TRACK_MANAGED_SETTINGS=str(self.tmp / "managed-settings.json"))
 
     PICKS = {"schema_version": 1, "revision": 1,
              "skills": {"pause": "on", "safe-commit": "on", "sigma": "on", "kappa": "name-only",
@@ -152,19 +155,21 @@ class TestInit(Base):
         self.run_t("init", self.dir)
         self.assertEqual((self.dir / "CLAUDE.md").read_bytes(), new)
 
-    def test_edge_gitignore_only_in_git_repo(self):
-        self.run_t("init", self.dir)
-        self.assertFalse((self.dir / ".gitignore").exists())
+    def test_red_gitignore_in_non_git_folder_gets_4_lines_and_notice(self):
+        r = self.run_t("init", self.dir)
+        self.assertEqual((self.dir / ".gitignore").read_text().splitlines(), GITIGNORE)
+        self.assertIn("is not a git repo", r.stdout)
         (self.dir / ".git").mkdir()
-        self.run_t("init", self.dir)
-        self.assertIn("*.md.*.tmp", (self.dir / ".gitignore").read_text())
+        r = self.run_t("init", self.dir)
+        self.assertEqual((self.dir / ".gitignore").read_text().splitlines(), GITIGNORE)  # no duplicates
+        self.assertNotIn("is not a git repo", r.stdout)
 
     def test_edge_gitignore_in_subfolder_of_repo(self):
         subprocess.run(["git", "init", "-q", str(self.dir)], check=True)
         sub = self.dir / "sub"
         sub.mkdir()
         self.run_t("init", sub)
-        self.assertEqual((sub / ".gitignore").read_text().splitlines(), [".track.lock", "*.md.*.tmp"])
+        self.assertEqual((sub / ".gitignore").read_text().splitlines(), GITIGNORE)
         self.assertFalse((self.dir / ".gitignore").exists())
 
     def test_green_safe_commit_stays_on(self):
@@ -867,10 +872,14 @@ class TestPicks(Base):
     def test_red_no_picks_init_settings_probe_refuse_nothing_written(self):
         (self.data / "picks.json").unlink()
         before = self.tree()
-        for verb in ("init", "settings", "probe"):
+        for verb in ("settings", "probe"):
             r = self.run_t(verb, self.dir, ok=False)
             self.assertEqual(r.returncode, 1, verb)
             self.assertIn("not configured", r.stderr)
+        r = self.run_t("init", self.dir, "--timeout", "1", ok=False)  # no picks: init opens the picker, nobody saves
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("timed out", r.stdout + r.stderr)
+        self.assertIn("picks import", r.stderr)
         self.assertEqual(self.tree(), before)
 
     def test_red_corrupt_picks_refused_no_writes(self):
@@ -1067,6 +1076,509 @@ class TestPicks(Base):
         self.env["TRACK_CLAUDE_BIN"] = "/nonexistent/claude"
         self.run_t("session-end", "--transcript", tr, "--cwd", self.dir, "--session", "sx")
         self.assertIn("writer is off in picks", (self.tmp / "claude" / "logs" / "track.log").read_text())
+
+
+def http(port, method, path, headers=None, body=b"", host=None, raw_headers=None):
+    """One raw HTTP request (no http library, so every header is under the test's control). (status, headers, body)."""
+    hs = {"Host": host if host is not None else f"127.0.0.1:{port}"}
+    hs.update(headers or {})
+    if body and "Content-Length" not in hs:
+        hs["Content-Length"] = str(len(body))
+    lines = [f"{method} {path} HTTP/1.1"] + [f"{k}: {v}" for k, v in hs.items() if v is not None] + list(raw_headers or [])
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+        s.sendall(("\r\n".join(lines) + "\r\n\r\n").encode() + body)
+        data = b""
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    if not data:
+        raise ConnectionError("empty reply")
+    head, _, rest = data.partition(b"\r\n\r\n")
+    hl = head.decode("latin-1").split("\r\n")
+    return int(hl[0].split(" ")[1]), {k.lower(): v.strip() for k, v in (l.split(":", 1) for l in hl[1:])}, rest
+
+
+class PickerBase(Base):
+    def setUp(self):
+        super().setUp()
+        self.add_fixture_plugin()
+
+    def add_fixture_plugin(self):
+        """An installed plugin "hooky@hm" with one skill and one hook, plus hooks in user, local, project and managed settings."""
+        root = self.tmp / "plugins" / "cache" / "hooky"
+        (root / ".claude-plugin").mkdir(parents=True)
+        (root / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": "hooky", "description": "Hook demo plugin"}))
+        (root / "skills" / "hk-skill").mkdir(parents=True)
+        (root / "skills" / "hk-skill" / "SKILL.md").write_text("---\nname: hk-skill\ndescription: x\n---\n")
+        (root / "hooks").mkdir()
+        (root / "hooks" / "hooks.json").write_text(json.dumps({"hooks": {"SessionStart": [{"hooks": [
+            {"type": "command", "command": "node ${CLAUDE_PLUGIN_ROOT}/hooks/hk-start.js --key=HIDDENARG"}]}]}}))
+        ip = self.tmp / "plugins" / "installed_plugins.json"
+        ip.write_text(json.dumps({"version": 2, "plugins": {"hooky@hm": [{"installPath": str(root)}]}}))
+        g = json.loads(self.glob.read_text())
+        g["hooks"] = {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 /opt/x/guard.py --pw=HIDDENARG"}]}]}
+        self.glob.write_text(json.dumps(g))
+        (self.tmp / "managed-settings.json").write_text(json.dumps({
+            "enabledPlugins": {"zed@zm": True},
+            "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "/usr/local/bin/stopper.sh"}]}]}}))
+        alpha = self.tmp / "claude" / "skills" / "alpha" / "SKILL.md"
+        alpha.write_text("---\nname: alpha\ndescription: >\n  Alpha does things </script><script>alert(1)</script>\n  & more\n---\nbody\n")
+
+    def start_pick(self, *extra, verb="pick", open_form=True):
+        """Start pick/init, read the URL it prints and (open_form) load the form once, as the browser would."""
+        proc = subprocess.Popen([sys.executable, str(TRACK), verb, str(self.dir), *extra], env=self.env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        line = proc.stdout.readline()
+        m = re.search(r"http://127\.0\.0\.1:(\d+)(/[A-Za-z0-9_-]+/)", line)
+        self.assertTrue(m, line + proc.stderr.read() if proc.poll() is not None else line)
+        self.url_line, self.save_tok = line, None
+        port, token = int(m.group(1)), m.group(2)
+        if open_form:
+            code, _, body = http(port, "GET", token)
+            self.assertEqual(code, 200)
+            self.save_tok = self.form_save_token(body.decode())
+        return proc, port, token
+
+    @staticmethod
+    def form_save_token(html):
+        data = json.loads(re.search(r'<script type="application/json" id="data">(.*?)</script>', html, re.S).group(1))
+        return data.get("save_token")
+
+    def post(self, port, token, payload, **kw):
+        body = json.dumps(payload).encode() if not isinstance(payload, bytes) else payload
+        headers = {"Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"}
+        if self.save_tok:
+            headers["X-Track-Save"] = self.save_tok
+        headers.update(kw.pop("headers", {}))
+        return http(port, "POST", token + "save", headers, body, **kw)
+
+    def finish(self, proc):
+        out, err = proc.communicate(timeout=30)
+        return proc.returncode, out, err
+
+
+class TestCatalog(PickerBase):
+    def test_green_catalog_lists_skills_plugins_and_hooks_by_source(self):
+        (self.dir / ".claude").mkdir()
+        (self.dir / ".claude" / "settings.local.json").write_text(json.dumps({"hooks": {"Notification": [
+            {"hooks": [{"type": "command", "command": "bash ~/bin/ping.sh"}]}]}}))
+        (self.dir / ".claude" / "settings.json").write_text(json.dumps({"hooks": {"PostToolUse": [
+            {"matcher": "Edit|Write", "hooks": [{"type": "command", "command": "npx prettier --write"}]}]}}))
+        r = self.run_t("catalog", self.dir, "--json")
+        self.assertNotIn("HIDDENARG", r.stdout)  # hook rows carry the script name only
+        c = json.loads(r.stdout)
+        names = {s["name"]: s for s in c["skills"]}
+        self.assertEqual(sorted(names), ["alpha", "ask", "deep-dive", "pause", "safe-commit"])
+        self.assertEqual(names["ask"]["kind"], "command")
+        self.assertIn("Alpha does things", names["alpha"]["description"])
+        plugins = {p["key"]: p for p in c["plugins"]}
+        self.assertEqual(plugins["hooky@hm"]["skills"], ["hk-skill"])
+        self.assertEqual(plugins["hooky@hm"]["hooks"], [{"event": "SessionStart", "matcher": "", "script": "hk-start.js"}])
+        self.assertEqual(plugins["hooky@hm"]["description"], "Hook demo plugin")
+        self.assertTrue(plugins["a@m"]["on_in_user_settings"])
+        self.assertFalse(plugins["b@m"]["on_in_user_settings"])
+        self.assertEqual(plugins["zed@zm"]["locked"], "managed settings")
+        self.assertEqual(c["own_plugin"], "track@track")
+        rows = {(h["source"], h["event"], h["script"]) for h in c["hooks"]}
+        self.assertEqual(rows, {("user", "PreToolUse", "guard.py"), ("local", "Notification", "ping.sh"),
+                                ("project", "PostToolUse", "npx"), ("plugin", "SessionStart", "hk-start.js"),
+                                ("managed", "Stop", "stopper.sh")})
+        self.assertTrue(all(h["locked"] == (h["source"] == "managed") for h in c["hooks"]))
+        self.assertEqual(next(h for h in c["hooks"] if h["source"] == "plugin")["plugin"], "hooky@hm")
+
+    def test_edge_catalog_is_read_only(self):
+        before = self.snapshot()
+        self.run_t("catalog", self.dir)
+        self.run_t("catalog", self.dir, "--json")
+        self.assertEqual(self.snapshot(), before)
+
+
+class TestPicker(PickerBase):
+    GOOD = {"skills": {"alpha": "on", "pause": "name-only"}, "plugins": ["hooky@hm"],
+            "hooks_all_off": False, "trust_line": False, "session_end_writer": True}
+
+    def picks(self):
+        return json.loads((self.data / "picks.json").read_text())
+
+    def test_green_valid_post_saves_and_listener_exits(self):
+        proc, port, token = self.start_pick("--timeout", "30")
+        self.assertTrue(token.strip("/"))
+        code, _, body = self.post(port, token, self.GOOD)
+        self.assertEqual(code, 200, body)
+        rc, out, err = self.finish(proc)
+        self.assertEqual(rc, 0, out + err)
+        p = self.picks()
+        self.assertEqual(p["skills"], self.GOOD["skills"])
+        self.assertEqual(p["plugins"], ["hooky@hm"])
+        self.assertIs(p["session_end_writer"], True)
+        self.assertEqual(p["revision"], 2)
+        self.assertTrue((self.data / "picks.json.bak").exists())
+
+    def test_green_get_serves_form_with_csp_nonce_and_escaped_data(self):
+        proc, port, token = self.start_pick("--timeout", "30", open_form=False)
+        code, hs, body = http(port, "GET", token)
+        self.assertEqual(code, 200)
+        html = body.decode()
+        csp = hs["content-security-policy"]
+        self.assertIn("default-src 'none'", csp)
+        nonce = re.search(r"script-src 'nonce-([^']+)'", csp).group(1)
+        self.assertIn(f'<script nonce="{nonce}">', html)
+        self.assertNotIn("{{NONCE}}", html)
+        self.assertNotIn("{{DATA}}", html)
+        self.assertNotIn("<script>alert", html)  # a description cannot close the data block
+        self.assertIn("\\u003c/script\\u003e", html)
+        self.assertEqual(hs["x-content-type-options"], "nosniff")
+        self.assertEqual(hs["connection"], "close")
+        proc.kill()
+
+    def test_red_b2_url_token_is_good_for_one_get(self):
+        proc, port, token = self.start_pick("--timeout", "30")  # the first GET happened here
+        self.assertEqual(http(port, "GET", token)[0], 404)  # a second reader of the URL gets nothing
+        proc.kill()
+
+    def test_red_b2_post_needs_the_forms_save_token(self):
+        before = self.picks()
+        proc, port, token = self.start_pick("--timeout", "30", open_form=False)
+        self.assertEqual(self.post(port, token, self.GOOD)[0], 403)  # URL token only, form never loaded
+        code, _, body = http(port, "GET", token)
+        tok = self.form_save_token(body.decode())
+        self.assertTrue(tok and len(tok) >= 20)
+        self.assertEqual(self.post(port, token, self.GOOD)[0], 403)  # still no save token in the request
+        self.save_tok = tok[:-1] + ("A" if tok[-1] != "A" else "B")
+        self.assertEqual(self.post(port, token, self.GOOD)[0], 403)  # wrong save token
+        self.assertEqual(self.picks(), before)
+        self.assertIsNone(proc.poll())
+        cmdline = Path(f"/proc/{proc.pid}/cmdline").read_bytes().decode(errors="replace")
+        self.save_tok = tok
+        self.assertEqual(self.post(port, token, self.GOOD)[0], 200)
+        rc, out, err = self.finish(proc)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.picks()["skills"], self.GOOD["skills"])
+        for where in (self.url_line, out, err, cmdline, token):
+            self.assertNotIn(tok, where)
+
+    def test_red_template_renders_with_text_only(self):
+        t = (TRACK.parent.parent / "skills" / "track" / "templates" / "picker.html").read_text()
+        for bad in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", " style=\""):
+            self.assertNotIn(bad, t)
+
+    def test_green_template_script_parses(self):
+        t = (TRACK.parent.parent / "skills" / "track" / "templates" / "picker.html").read_text()
+        js = re.search(r'<script nonce="\{\{NONCE\}\}">(.*?)</script>', t, re.S).group(1)
+        f = self.tmp / "picker-script.js"
+        f.write_text(js)
+        r = subprocess.run(["node", "--check", str(f)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_red_unwritable_picks_answers_500_and_keeps_listening(self):
+        before = self.picks()
+        proc, port, token = self.start_pick("--timeout", "30")
+        self.data.chmod(0o500)
+        self.addCleanup(self.data.chmod, 0o755)
+        code, _, body = self.post(port, token, self.GOOD)
+        self.assertEqual(code, 500, body)
+        self.assertIn("could not write picks", body.decode())
+        self.assertIsNone(proc.poll())
+        self.data.chmod(0o755)
+        self.assertEqual(self.picks(), before)
+        proc.kill()
+        self.assertIn("picker: save failed", proc.communicate(timeout=10)[1])
+
+    def test_red_bad_host_origin_token_and_shape_refused_picks_unchanged(self):
+        before = self.picks()
+        proc, port, token = self.start_pick("--timeout", "30")
+        self.assertEqual(http(port, "GET", token, host="evil.example:80")[0], 403)
+        self.assertEqual(http(port, "GET", token, host=f"localhost:{port}")[0], 403)
+        self.assertEqual(http(port, "GET", "/wrongtoken/")[0], 404)
+        self.assertEqual(self.post(port, "/wrongtoken/", self.GOOD)[0], 404)
+        self.assertEqual(self.post(port, token, self.GOOD, headers={"Origin": "http://evil.example"})[0], 403)
+        self.assertEqual(self.post(port, token, self.GOOD, headers={"Origin": None})[0], 403)
+        self.assertEqual(self.post(port, token, self.GOOD, headers={"Content-Type": "text/plain"})[0], 415)
+        self.assertEqual(http(port, "GET", token + "save")[0], 405)
+        self.assertEqual(self.post(port, token, self.GOOD, raw_headers=[f"Host: 127.0.0.1:{port}"])[0], 400)  # two Host headers
+        self.assertEqual(self.post(port, token, self.GOOD, headers={"Transfer-Encoding": "chunked"})[0], 400)
+        # over 1 MB: refused from the header, before any body is read
+        self.assertEqual(self.post(port, token, b"", headers={"Content-Length": "1000001"})[0], 413)
+        code, _, body = self.post(port, token, {**self.GOOD, "skills": {"nosuchskill": "on"}})
+        self.assertEqual(code, 400)
+        self.assertIn("nosuchskill", body.decode())
+        self.assertEqual(self.post(port, token, {**self.GOOD, "plugins": ["nosuch@x"]})[0], 400)
+        self.assertEqual(self.post(port, token, {**self.GOOD, "skills": {"alpha": "loud"}})[0], 400)
+        self.assertEqual(self.post(port, token, {**self.GOOD, "extra": 1})[0], 400)
+        self.assertEqual(self.post(port, token, b"{nope")[0], 400)
+        self.assertEqual(self.picks(), before)
+        self.assertIsNone(proc.poll())  # refused requests do not use up the one save
+        self.assertEqual(self.post(port, token, self.GOOD)[0], 200)
+        try:  # the listener closes after the one save: a second POST is refused or cannot connect
+            code = self.post(port, token, {**self.GOOD, "skills": {}})[0]
+            self.assertEqual(code, 409)
+        except OSError:
+            pass
+        self.assertEqual(self.finish(proc)[0], 0)
+        self.assertEqual(self.picks()["skills"], self.GOOD["skills"])
+
+    def browser_stub(self):
+        """A fake browser: records the arguments it was started with (what other users could see in /proc)."""
+        rec = self.tmp / "browser-argv.json"
+        stub = self.tmp / "fake-browser"
+        stub.write_text(f"#!{sys.executable}\nimport json, sys\njson.dump(sys.argv[1:], open({str(rec)!r}, 'w'))\n")
+        stub.chmod(0o755)
+        self.env["TRACK_BROWSER_CMD"] = str(stub)
+        return rec
+
+    def wait_for(self, path, secs=10):
+        end = time.monotonic() + secs
+        while not path.exists():
+            self.assertLess(time.monotonic(), end, f"{path} never appeared")
+            time.sleep(0.05)
+        time.sleep(0.05)
+        return json.loads(path.read_text())
+
+    def test_red_b2r_browser_gets_a_private_launcher_file_not_the_token(self):
+        rec = self.browser_stub()
+        proc, port, token = self.start_pick("--timeout", "30", open_form=False)
+        argv = self.wait_for(rec)
+        self.assertNotIn(token.strip("/"), " ".join(argv))  # the secret URL is not in the browser's argv
+        self.assertEqual(len(argv), 1)
+        self.assertTrue(argv[0].startswith("file://"), argv)
+        launcher = Path(argv[0][len("file://"):])
+        self.assertEqual(launcher.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(launcher.parent.stat().st_mode & 0o777, 0o700)
+        self.assertIn(f'content="0;url=http://127.0.0.1:{port}{token}"', launcher.read_text())
+        self.assertIn("paste", self.url_line + proc.stdout.readline() + proc.stdout.readline())  # fallback hint
+        code, _, body = http(port, "GET", token)
+        self.assertEqual(code, 200)
+        self.assertFalse(launcher.exists())  # gone after the first load
+        self.assertFalse(launcher.parent.exists())
+        self.save_tok = self.form_save_token(body.decode())
+        self.assertEqual(self.post(port, token, self.GOOD)[0], 200)  # the normal flow still saves
+        self.assertEqual(self.finish(proc)[0], 0)
+        self.assertEqual(self.picks()["skills"], self.GOOD["skills"])
+
+    def test_red_b2r_launcher_removed_on_timeout(self):
+        rec = self.browser_stub()
+        proc, port, token = self.start_pick("--timeout", "2", open_form=False)
+        launcher = Path(self.wait_for(rec)[0][len("file://"):])
+        self.assertTrue(launcher.exists())
+        rc, out, err = self.finish(proc)
+        self.assertEqual(rc, 2, out + err)
+        self.assertFalse(launcher.exists())
+        self.assertFalse(launcher.parent.exists())
+
+    def test_edge_timeout_exits_2_and_writes_nothing(self):
+        before = self.tree()
+        r = self.run_t("pick", self.dir, "--timeout", "1", ok=False)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("http://127.0.0.1:", r.stdout)
+        self.assertIn("timed out", r.stdout)
+        self.assertEqual(self.tree(), before)
+
+    def tree(self):
+        return {str(p): h(p) for p in sorted(self.tmp.rglob("*")) if p.is_file()}
+
+    def test_green_picks_import_validates_and_saves(self):
+        f = self.tmp / "dl.json"
+        f.write_text(json.dumps({"schema_version": 1, **self.GOOD, "skills": {"alpha": "on", "elsewhere": "on"}}))
+        r = self.run_t("picks", "import", f)
+        self.assertIn("not installed here", r.stdout)  # a name from another machine is kept, with a note
+        self.assertEqual(self.picks()["skills"], {"alpha": "on", "elsewhere": "on"})
+        before = self.picks()
+        f.write_text(json.dumps({**self.GOOD, "skills": {"alpha": "loud"}}))
+        self.assertEqual(self.run_t("picks", "import", f, ok=False).returncode, 1)
+        f.write_text(json.dumps({**self.GOOD, "schema_version": 2}))
+        self.assertEqual(self.run_t("picks", "import", f, ok=False).returncode, 1)
+        self.assertEqual(self.picks(), before)
+
+
+class TestInitFlow(PickerBase):
+    def clean_home(self):
+        """No picks and no user settings.json: a first run on a fresh machine."""
+        (self.data / "picks.json").unlink()
+        self.glob.unlink()
+
+    def stub_claude(self):
+        """A fake `claude -p`: reports plugins and plugin hooks from the folder's settings, as Claude Code would."""
+        stub = self.tmp / "stub-claude"
+        stub.write_text(f"""#!{sys.executable}
+import json, os, pathlib
+s = json.loads(pathlib.Path(".claude/settings.local.json").read_text())
+g = pathlib.Path(os.environ["TRACK_GLOBAL_SETTINGS"])
+try:
+    inst = json.loads((g.parent / "plugins" / "installed_plugins.json").read_text())["plugins"]
+except OSError:
+    inst = {{}}
+on = [k for k, v in (s.get("enabledPlugins") or {{}}).items() if v is True]
+try:
+    mode = json.loads(g.read_text())["permissions"]["defaultMode"]
+except (OSError, KeyError):
+    mode = "default"
+sk = ["track:track"] + [n for n, v in (s.get("skillOverrides") or {{}}).items() if v != "off"]
+print(json.dumps({{"type": "system", "subtype": "init", "permissionMode": mode, "skills": sk,
+                  "slash_commands": sk, "plugins": [{{"source": k}} for k in on]}}))
+for k in on:
+    if s.get("disableAllHooks") or k not in inst:
+        continue
+    hj = pathlib.Path(inst[k][0]["installPath"]) / "hooks" / "hooks.json"
+    for ev, groups in json.loads(hj.read_text())["hooks"].items():
+        for gr in groups:
+            for hk in gr["hooks"]:
+                name = os.path.basename(hk["command"].split()[1])
+                print(json.dumps({{"type": "system", "subtype": "hook_started", "hook_name": ev + ":" + name}}))
+""")
+        stub.chmod(0o755)
+        self.env["TRACK_CLAUDE_BIN"] = str(stub)
+
+    def test_red_clean_home_init_completes_without_trust_line(self):
+        self.clean_home()
+        self.stub_claude()
+        subprocess.run(["git", "init", "-q", str(self.dir)], check=True)
+        proc, port, token = self.start_pick("--timeout", "30", verb="init")
+        self.assertEqual(self.post(port, token, {"skills": {"alpha": "on"}, "plugins": []})[0], 200)
+        rc, out, err = self.finish(proc)
+        self.assertEqual(rc, 0, out + err)
+        for d in DOCS:
+            self.assertTrue((self.dir / f"{d}.md").exists())
+        self.assertEqual((self.dir / ".gitignore").read_text().splitlines(), GITIGNORE)
+        s = json.loads((self.dir / ".claude/settings.local.json").read_text())
+        self.assertEqual(s["enabledPlugins"], {"hooky@hm": False, "track@track": True})
+        self.assertEqual(s["skillOverrides"]["alpha"], "on")
+        self.assertFalse(self.glob.exists())  # trust line not picked: user settings untouched, not even created
+        self.assertNotIn("trust line", out)
+        self.assertEqual(json.loads((self.data / "folders.json").read_text())["folders"], [str(self.dir.resolve())])
+        r = self.run_t("probe", self.dir)  # the user's global mode is not auto: a WARN, not a failure
+        self.assertIn("probe: WARN session started in 'default' mode", r.stdout)
+        self.run_t("check", self.dir)
+
+    def test_green_trust_line_only_when_picked(self):
+        self.write_picks(trust_line=False)
+        before = self.glob.read_bytes()
+        self.run_t("init", self.dir)
+        self.assertEqual(self.glob.read_bytes(), before)
+        self.assertFalse((self.tmp / "backups").exists())
+        self.write_picks(trust_line=True)
+        r = self.run_t("init", self.dir)
+        self.assertEqual(self.trust_count(), 1)
+        self.assertIn("to remove it, delete that line", r.stdout)
+
+    def test_red_trust_line_creates_missing_settings_file(self):
+        self.glob.unlink()
+        self.run_t("init", self.dir)
+        self.assertEqual(self.trust_count(), 1)
+
+    def test_red_invalid_user_settings_aborts_before_any_write(self):
+        self.glob.write_text("{not json")
+        before = {str(p): h(p) for p in sorted(self.tmp.rglob("*")) if p.is_file()}
+        r = self.run_t("init", self.dir, ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not valid JSON", r.stderr)
+        (self.data / "picks.json").unlink()  # no picks: refused before the picker opens
+        before = {str(p): h(p) for p in sorted(self.tmp.rglob("*")) if p.is_file()}
+        r = self.run_t("init", self.dir, ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("picker: open", r.stdout)
+        self.assertEqual({str(p): h(p) for p in sorted(self.tmp.rglob("*")) if p.is_file()}, before)
+        self.assertEqual(list(self.dir.iterdir()), [])
+
+    def test_green_defaults_writes_track_only_picks(self):
+        (self.data / "picks.json").unlink()
+        self.run_t("init", self.dir, "--defaults")
+        p = json.loads((self.data / "picks.json").read_text())
+        self.assertEqual((p["skills"], p["plugins"], p["trust_line"]), ({}, [], False))
+        s = json.loads((self.dir / ".claude/settings.local.json").read_text())
+        self.assertIs(s["enabledPlugins"]["track@track"], True)
+        self.assertEqual(set(s["skillOverrides"].values()), {"off"})
+
+    def test_edge_existing_picks_no_picker_repick_times_out_unchanged(self):
+        r = self.run_t("init", self.dir)
+        self.assertNotIn("picker", r.stdout)
+        before = (self.data / "picks.json").read_bytes()
+        r = self.run_t("init", self.dir, "--repick", "--timeout", "1", ok=False)
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual((self.data / "picks.json").read_bytes(), before)
+
+    def test_edge_gitignore_crlf_and_missing_newline(self):
+        (self.dir / ".gitignore").write_bytes(b"node_modules\r\n.track.lock\r\n")
+        self.run_t("init", self.dir)
+        raw = (self.dir / ".gitignore").read_bytes()
+        self.assertEqual(raw, b"node_modules\r\n.track.lock\r\n*.md.*.tmp\r\n.claude/settings.local.json\r\n"
+                              b".claude/settings.local.json.bak\r\n")
+        other = self.tmp / "other"
+        other.mkdir()
+        (other / ".gitignore").write_bytes(b"build-out")
+        self.run_t("init", other)
+        self.assertEqual((other / ".gitignore").read_text().splitlines(), ["build-out"] + GITIGNORE)
+
+    def test_red_b1_symlinked_gitignore_left_alone(self):
+        outside = self.tmp / "outside.txt"
+        outside.write_text("keep me\n")
+        (self.dir / ".gitignore").symlink_to(outside)
+        r = self.run_t("init", self.dir)
+        self.assertEqual(outside.read_text(), "keep me\n")
+        self.assertTrue((self.dir / ".gitignore").is_symlink())
+        self.assertIn(".gitignore is not a regular file", r.stdout)
+        (self.dir / ".gitignore").unlink()
+        (self.dir / ".gitignore").mkdir()  # a folder named .gitignore: same, no write, no crash
+        r = self.run_t("init", self.dir)
+        self.assertIn(".gitignore is not a regular file", r.stdout)
+
+    def test_red_f2_invalid_local_settings_aborts_before_any_write(self):
+        (self.dir / ".claude").mkdir()
+        (self.dir / ".claude" / "settings.local.json").write_text("{broken")
+        r = self.run_t("init", self.dir, ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("nothing written", r.stderr)
+        self.assertEqual(sorted(str(x.relative_to(self.dir)) for x in self.dir.rglob("*")),
+                         [".claude", ".claude/settings.local.json"])
+        self.assertEqual((self.dir / ".claude" / "settings.local.json").read_text(), "{broken")
+
+    def test_red_d2_no_picks_invalid_local_settings_writes_nothing_at_all(self):
+        (self.data / "picks.json").unlink()
+        (self.dir / ".claude").mkdir()
+        (self.dir / ".claude" / "settings.local.json").write_text("{broken")
+        before = {str(x): h(x) for x in sorted(self.tmp.rglob("*")) if x.is_file()}
+        for extra in (["--defaults"], ["--timeout", "5"]):
+            r = self.run_t("init", self.dir, *extra, ok=False)
+            self.assertEqual(r.returncode, 1, extra)
+            self.assertIn("not valid JSON", r.stderr)
+            self.assertNotIn("picker: open", r.stdout)
+            self.assertFalse((self.data / "picks.json").exists())
+            self.assertEqual({str(x): h(x) for x in sorted(self.tmp.rglob("*")) if x.is_file()}, before)
+
+    def test_red_tracked_settings_file_prints_git_rm_never_runs_it(self):
+        subprocess.run(["git", "init", "-q", str(self.dir)], check=True)
+        (self.dir / ".claude").mkdir()
+        (self.dir / ".claude/settings.local.json").write_text("{}\n")
+        subprocess.run(["git", "-C", str(self.dir), "add", "-f", ".claude/settings.local.json"], check=True)
+        r = self.run_t("init", self.dir)
+        self.assertIn(f"git -C {self.dir.resolve()} rm --cached .claude/settings.local.json", r.stdout)
+        ls = subprocess.run(["git", "-C", str(self.dir), "ls-files", ".claude/settings.local.json"],
+                            capture_output=True, text=True, check=True)
+        self.assertEqual(ls.stdout.strip(), ".claude/settings.local.json")  # still tracked: track never ran git rm
+
+    def test_green_hooks_proof_plugin_hooks_follow_plugin_and_all_off(self):
+        self.stub_claude()
+        self.write_picks(skills={}, plugins=["hooky@hm"])
+        self.run_t("init", self.dir)
+        r = self.run_t("probe", self.dir)
+        self.assertIn("SessionStart:hk-start.js", r.stdout)
+        self.write_picks(skills={}, plugins=[])  # untick the plugin: its hook goes with it
+        fresh = self.tmp / "fresh"
+        fresh.mkdir()
+        self.run_t("init", fresh)
+        r = self.run_t("probe", fresh)
+        self.assertIn("hooks that ran (on by design): none", r.stdout)
+        # In a folder set up before, the plugin's earlier true reads as a folder opt-in and stays (existing rule).
+        self.run_t("settings", self.dir)
+        self.assertIn("SessionStart:hk-start.js", self.run_t("probe", self.dir).stdout)
+        self.write_picks(skills={}, plugins=["hooky@hm"], hooks_all_off=True)
+        self.run_t("settings", self.dir)
+        s = json.loads((self.dir / ".claude/settings.local.json").read_text())
+        self.assertIs(s["disableAllHooks"], True)
+        r = self.run_t("probe", self.dir)
+        self.assertIn("hooks that ran (on by design): none", r.stdout)
 
 
 if __name__ == "__main__":

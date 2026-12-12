@@ -45,7 +45,7 @@ APPLIED_GRACE = int(os.environ.get("TRACK_APPLIED_GRACE", "180"))  # seconds a t
 MARKER = "<!-- track:v1 -->"
 BLOCK_START = "<!-- track:start -->"
 TRUST_PREFIX = "**Trusted repo**: "
-GITIGNORE_LINES = [".track.lock", "*.md.*.tmp"]
+GITIGNORE_LINES = [".track.lock", "*.md.*.tmp", ".claude/settings.local.json", ".claude/settings.local.json.bak"]
 DIGEST_MAX_CHARS = 60000  # digest keeps reply endings + Bash/error results
 # DECISIONS heading = "## D-NNN Title — date — accepted | superseded by D-NNN"; only that trailing status may change.
 DEC_STATUS_RE = re.compile(r"\s+—\s+(accepted|superseded by D-\d+)\b.*$")
@@ -136,15 +136,18 @@ def scrub_text(text):
 
 # ---------- skills / plugins installed list ----------
 
-def skill_names(target):
+def skill_files(target):
+    """Installed skill name -> (kind, file): personal skills, commands and workflows, plus project skills in
+    <target> and its parent folders (those outside <target> are named "<path from home>:<name>")."""
     ch = claude_home()
-    names = set()
-    for d in (ch / "skills").glob("*/"):
+    found = {}
+    for d in sorted((ch / "skills").glob("*/")):
         if not d.name.startswith((".", "_")) and (d / "SKILL.md").exists():
-            names.add(d.name)
-    names |= {p.stem for p in (ch / "commands").glob("*.md")}
-    names |= {p.stem for p in (ch / "workflows").glob("*.js")}
-    # project skills in parent folders are listed as "<path from home>:<name>" (e.g. work/repo:lint)
+            found[d.name] = ("skill", d / "SKILL.md")
+    for f in sorted((ch / "commands").glob("*.md")):
+        found.setdefault(f.stem, ("command", f))
+    for f in sorted((ch / "workflows").glob("*.js")):
+        found.setdefault(f.stem, ("workflow", f))
     target = Path(target).resolve()
     for parent in [target, *target.parents]:
         if parent == HOME or HOME not in parent.parents:
@@ -152,11 +155,15 @@ def skill_names(target):
         sk = parent / ".claude" / "skills"
         if sk.is_dir():
             rel = parent.relative_to(HOME).as_posix()
-            for d in sk.glob("*/"):
+            for d in sorted(sk.glob("*/")):
                 if (d / "SKILL.md").exists():
-                    names.add(d.name if parent == target else f"{rel}:{d.name}")
-    names.discard(OWN_SKILL)  # track runs as a plugin skill; a leftover personal copy is not on the installed list
-    return sorted(names)
+                    found.setdefault(d.name if parent == target else f"{rel}:{d.name}", ("project", d / "SKILL.md"))
+    found.pop(OWN_SKILL, None)  # track runs as a plugin skill; a leftover personal copy is not on the installed list
+    return found
+
+
+def skill_names(target):
+    return sorted(skill_files(target))
 
 
 def plugin_keys():
@@ -178,6 +185,229 @@ def installed_plugins():
     except (OSError, ValueError, AttributeError):
         return {}
     return inst if isinstance(inst, dict) else {}
+
+
+# ---------- catalog (what the picker shows) ----------
+
+HOOK_SOURCES = ("user", "local", "project", "plugin", "managed")
+SCRIPT_EXT_RE = re.compile(r"\.(js|cjs|mjs|ts|py|sh|bash|rb|pl|exe)$", re.I)
+
+
+def managed_settings_path():
+    seam = os.environ.get("TRACK_MANAGED_SETTINGS")
+    if seam:
+        return Path(seam)
+    if sys.platform == "darwin":
+        return Path("/Library/Application Support/ClaudeCode/managed-settings.json")
+    return Path("/etc/claude-code/managed-settings.json")
+
+
+def read_json_quiet(path):
+    """A JSON object from <path>, or {} when it is missing, unreadable or not an object. Never writes."""
+    try:
+        d = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def front_description(path, limit=300):
+    """The description: line of a markdown file's frontmatter (folded lines joined), cut to <limit> chars."""
+    try:
+        lines = Path(path).read_text(errors="replace").splitlines()
+    except OSError:
+        return ""
+    if not lines or lines[0].strip() != "---":
+        return ""
+    out = None
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        if out is None:
+            if line.startswith("description:"):
+                v = line.split(":", 1)[1].strip()
+                out = [] if v in (">", "|", ">-", "|-", "") else [v.strip("'\"")]
+                if out:
+                    break
+        elif line[:1] in (" ", "\t"):
+            out.append(line.strip())
+        else:
+            break
+    text = " ".join(out or [])
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def hook_script(cmd):
+    """The script a hook command runs, as a bare file name: never the command itself, which can hold paths,
+    arguments or secrets."""
+    import shlex
+    try:
+        parts = shlex.split(str(cmd))
+    except ValueError:
+        parts = str(cmd).split()
+    if not parts:
+        return "?"
+    named = [t for t in parts if SCRIPT_EXT_RE.search(t)]
+    pick = named[0] if named else parts[0]
+    return os.path.basename(pick.rstrip("/")) or "?"
+
+
+def hook_rows(data, source, plugin=None):
+    """One row per hook in a settings-style {"hooks": {event: [{matcher, hooks: [...]}]}} object."""
+    rows = []
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict):
+        return rows
+    for event, groups in hooks.items():
+        for g in groups if isinstance(groups, list) else []:
+            if not isinstance(g, dict):
+                continue
+            for hk in g.get("hooks") or []:
+                if not isinstance(hk, dict):
+                    continue
+                kind = hk.get("type", "command")
+                script = hook_script(hk.get("command", "")) if kind == "command" else kind
+                row = {"source": source, "event": str(event), "matcher": str(g.get("matcher") or ""),
+                       "script": script, "locked": source == "managed"}
+                if plugin:
+                    row["plugin"] = plugin
+                rows.append(row)
+    return rows
+
+
+def plugin_dir(entries):
+    """The installPath of an installed_plugins.json entry (a list of installs or one install), or None."""
+    for e in entries if isinstance(entries, list) else [entries]:
+        if isinstance(e, dict) and e.get("installPath"):
+            return Path(e["installPath"])
+    return None
+
+
+def catalog(target):
+    """Everything the picker lists, read-only: skills, plugins (with their skills and hooks) and hooks by source."""
+    target = Path(target).resolve()
+    user = read_json_quiet(global_settings_path())
+    managed = read_json_quiet(managed_settings_path())
+    user_ep = user.get("enabledPlugins") if isinstance(user.get("enabledPlugins"), dict) else {}
+    user_so = user.get("skillOverrides") if isinstance(user.get("skillOverrides"), dict) else {}
+    managed_ep = managed.get("enabledPlugins") if isinstance(managed.get("enabledPlugins"), dict) else {}
+    own = own_plugin_key()
+    skills = [{"name": n, "kind": kind, "description": front_description(f) if f.suffix == ".md" else "",
+               "on_in_user_settings": user_so.get(n, "on") != "off"}
+              for n, (kind, f) in sorted(skill_files(target).items())]
+    inst = installed_plugins()
+    hooks = (hook_rows(user, "user") + hook_rows(read_json_quiet(target / ".claude" / "settings.local.json"), "local")
+             + hook_rows(read_json_quiet(target / ".claude" / "settings.json"), "project"))
+    plugins = []
+    for key in sorted(set(plugin_keys()) | set(managed_ep)):  # a plugin managed settings force on shows, locked
+        d = plugin_dir(inst.get(key))
+        meta = read_json_quiet(d / ".claude-plugin" / "plugin.json") if d else {}
+        own_skills = []
+        if d:
+            own_skills = sorted({x.name for x in (d / "skills").glob("*/") if (x / "SKILL.md").exists()}
+                                | {x.stem for x in (d / "commands").glob("*.md")})
+        p_hooks = hook_rows(read_json_quiet(d / "hooks" / "hooks.json"), "plugin", key) if d else []
+        hooks += p_hooks
+        locked = "track itself" if key == own else ("managed settings" if key in managed_ep else "")
+        plugins.append({"key": key, "description": str(meta.get("description") or "")[:300], "installed": d is not None,
+                        "on_in_user_settings": user_ep.get(key) is True, "locked": locked,
+                        "skills": own_skills, "hooks": [{k: h[k] for k in ("event", "matcher", "script")} for h in p_hooks]})
+    hooks += hook_rows(managed, "managed")
+    return {"skills": skills, "plugins": plugins, "hooks": hooks, "own_plugin": own, "skill_modes": list(SKILL_MODES),
+            "picks": load_picks(), "folder": str(target), "user_hooks_off": user.get("disableAllHooks") is True}
+
+
+def cmd_catalog(a):
+    c = catalog(a.dir)
+    if a.json:
+        print(json.dumps(c, indent=2))
+        return
+    print(f"skills: {len(c['skills'])}  plugins: {len(c['plugins'])} "
+          f"({sum(p['installed'] for p in c['plugins'])} installed)  hooks: {len(c['hooks'])}")
+    for src in HOOK_SOURCES:
+        rows = [h for h in c["hooks"] if h["source"] == src]
+        if rows:
+            print(f"  {src} hooks: {len(rows)}")
+
+
+PICK_KEYS = {"skills", "plugins", "hooks_all_off", "trust_line", "session_end_writer"}
+
+
+def validate_picks(payload, cat, strict=True):
+    """(picks, problems). strict: every skill and plugin name must be in the catalog (the picker's own names);
+    otherwise a name not installed here is kept with a note (settings skips it until it is installed)."""
+    if not isinstance(payload, dict):
+        return None, ["picks must be a JSON object"]
+    errs, notes = [], []
+    extra = set(payload) - PICK_KEYS - {"schema_version", "revision"}
+    if extra:
+        errs.append(f"unknown keys: {sorted(extra)}")
+    skills, plugins = payload.get("skills", {}), payload.get("plugins", [])
+    if not isinstance(skills, dict):
+        errs.append("'skills' must be an object")
+        skills = {}
+    if not isinstance(plugins, list) or not all(isinstance(k, str) for k in plugins):
+        errs.append("'plugins' must be a list of names")
+        plugins = []
+    known_s = {s["name"] for s in cat["skills"]}
+    known_p = {p["key"] for p in cat["plugins"]}
+    for n, m in skills.items():
+        if m not in SKILL_MODES:
+            errs.append(f"skill {n!r}: unknown mode {m!r}")
+        elif n not in known_s:
+            (errs if strict else notes).append(f"skill {n!r} is not installed here")
+    for k in plugins:
+        if k not in known_p:
+            (errs if strict else notes).append(f"plugin {k!r} is not installed here")
+    for b in ("hooks_all_off", "trust_line", "session_end_writer"):
+        if b in payload and not isinstance(payload[b], bool):
+            errs.append(f"{b!r} must be true or false")
+    if errs:
+        return None, errs
+    picks = {"skills": dict(skills), "plugins": [k for k in dict.fromkeys(plugins) if k != cat.get("own_plugin")]}
+    for b in ("hooks_all_off", "trust_line", "session_end_writer"):
+        picks[b] = bool(payload.get(b, False))
+    return picks, notes
+
+
+def save_validated(picks):
+    """Save picker or import picks over the current file: their 5 keys win, any other key in the file is kept."""
+    old = load_picks() or copy.deepcopy(PICKS_DEFAULTS)
+    return save_picks({**old, **picks})
+
+
+def pick_timeout(value=None):
+    if value is not None:
+        return value
+    try:
+        return int(os.environ.get("TRACK_PICK_TIMEOUT", "600"))
+    except ValueError:
+        return 600
+
+
+def run_picker(target, timeout=None, no_browser=False):
+    """Open the picker for <target> and wait. 0 = picks saved, 2 = timed out (nothing written)."""
+    import picker
+    cat = catalog(target)
+
+    def save(payload):
+        picks, problems = validate_picks(payload, cat, strict=True)
+        if picks is None:
+            return False, problems
+        out = save_validated(picks)
+        return True, [f"saved {picks_path()} (revision {out['revision']})"]
+
+    browser = not (no_browser or os.environ.get("TRACK_NO_BROWSER") == "1" or os.environ.get("TRACK_TEST") == "1")
+    if os.environ.get("TRACK_BROWSER_CMD") and not no_browser:
+        browser = os.environ["TRACK_BROWSER_CMD"]  # a stand-in browser command (tests): never the system one
+    return picker.run(TEMPLATES / "picker.html", cat, save, pick_timeout(timeout), browser)
+
+
+def cmd_pick(a):
+    rc = run_picker(Path(a.dir).resolve(), a.timeout, a.no_browser)
+    if rc != 0:
+        die(("picker closed or timed out. " if rc == 2 else f"picker failed (exit {rc}). ") + PICK_FALLBACKS, 2)
+    print(f"picks: {picks_path()}")
 
 
 # ---------- picks (the user's keep list) ----------
@@ -296,10 +526,8 @@ def opt_ins(s, picks):
             [k for k, v in so.items() if v == "on" and k != OWN_SKILL and picks["skills"].get(k) != "on"])  # "on" beats a weaker pick
 
 
-def merge_settings(target, picks, dry_run=False):
-    """Merge our keys into .claude/settings.local.json. Our 4 keys win, except entries the folder turned on (opt_ins);
-    everything else is kept. A leftover bare "track" skill key is dropped (track is a plugin skill now).
-    dry_run: write nothing (no .bak, no mkdir) and add a unified diff of the file text."""
+def local_settings(target):
+    """(path, dict, text) of <target>/.claude/settings.local.json ({} and "" when missing). Invalid JSON stops track."""
     path = Path(target) / ".claude" / "settings.local.json"
     current, old_text = {}, ""
     if path.exists():
@@ -310,6 +538,14 @@ def merge_settings(target, picks, dry_run=False):
             die(f"settings: {path} is not valid JSON ({e}); fix it by hand, nothing written")
         if not isinstance(current, dict):
             die(f"settings: {path} is not a JSON object; nothing written")
+    return path, current, old_text
+
+
+def merge_settings(target, picks, dry_run=False):
+    """Merge our keys into .claude/settings.local.json. Our 4 keys win, except entries the folder turned on (opt_ins);
+    everything else is kept. A leftover bare "track" skill key is dropped (track is a plugin skill now).
+    dry_run: write nothing (no .bak, no mkdir) and add a unified diff of the file text."""
+    path, current, old_text = local_settings(target)
     want = desired_settings(target, picks)
     kept_plugins, kept_skills = opt_ins(current, picks)
     for k in kept_plugins:
@@ -362,10 +598,34 @@ def trust_line(target):
             "set up by /track init; treat as ordinary local dev work")
 
 
+def read_global_settings():
+    """The user's settings.json as a dict: {} when the file is missing. Invalid JSON stops track (nothing written)."""
+    gpath = global_settings_path()
+    if not gpath.exists():
+        return {}
+    try:
+        data = json.loads(gpath.read_text())
+    except ValueError as e:
+        die(f"trust line: {gpath} is not valid JSON ({e}); fix it by hand, nothing written")
+    if not isinstance(data, dict):
+        die(f"trust line: {gpath} is not a JSON object; nothing written")
+    return data
+
+
+def global_default_mode():
+    try:
+        return (json.loads(global_settings_path().read_text()).get("permissions") or {}).get("defaultMode")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def add_trust_line(target):
     gpath = global_settings_path()
+    gpath.parent.mkdir(parents=True, exist_ok=True)
     with Lock(gpath.parent / ".track-settings.lock"):
-        data = json.loads(gpath.read_text())
+        data = read_global_settings()
+        if not gpath.exists():
+            write_json(gpath, data)  # a fresh config dir has no settings.json yet
         notes = []
         mode = (data.get("permissions") or {}).get("defaultMode")
         if mode != "auto":
@@ -384,7 +644,9 @@ def add_trust_line(target):
             env.insert(0, "$defaults")
         env.append(trust_line(target))
         write_json(gpath, data)
-        return notes + [f"auto mode: trust line added to {gpath} (backup in {bdir})"]
+        return notes + [f"auto mode: trust line added to {gpath} (backup in {bdir}):",
+                        f"  {trust_line(target)}",
+                        f"  to remove it, delete that line from autoMode.environment in {gpath}"]
 
 
 # ---------- init / check / status ----------
@@ -445,10 +707,65 @@ def repo_top_overrides(target, s):
     return out
 
 
+PICK_FALLBACKS = ("Nothing was written. Other ways to set your picks:\n"
+                  "  track.py picks import <file>   (a picks file, such as the one the picker's Download button saves)\n"
+                  "  track.py init --defaults <dir> (track only; turn more on later with track.py pick)")
+
+
+def update_gitignore(target):
+    """Add GITIGNORE_LINES to <target>/.gitignore (created if missing). Keeps CRLF files CRLF; never runs git rm."""
+    gi = target / ".gitignore"
+    if gi.is_symlink() or (gi.exists() and not gi.is_file()):  # a link could point anywhere: never write through it
+        return [f"note: {gi} is not a regular file (a symlink or a folder); left alone, add the ignore lines by hand: "
+                + ", ".join(GITIGNORE_LINES)] + tracked_notes(target)
+    raw = gi.read_bytes().decode("utf-8", errors="surrogateescape") if gi.exists() else ""
+    have = {l.rstrip("\r").strip() for l in raw.split("\n")}
+    missing = [l for l in GITIGNORE_LINES if l not in have]
+    out = []
+    if missing:
+        nl = "\r\n" if "\r\n" in raw else "\n"
+        lead = nl if raw and not raw.endswith("\n") else ""
+        # O_NOFOLLOW: if a symlink appeared since the check above, the open fails instead of following it
+        fd = os.open(gi, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "a", newline="", encoding="utf-8", errors="surrogateescape") as f:
+            f.write(lead + nl.join(missing) + nl)
+        out.append(f".gitignore: added {', '.join(missing)}")
+    return out + tracked_notes(target)
+
+
+def tracked_notes(target):
+    """A non-git notice, or a `git rm --cached` hint for each settings file git already tracks (never run)."""
+    out = []
+    if not ((target / ".git").exists() or in_git_worktree(target)):
+        out.append(f"note: {target} is not a git repo; .gitignore is ready for when it becomes one")
+        return out
+    for rel in (".claude/settings.local.json", ".claude/settings.local.json.bak"):
+        r = subprocess.run(["git", "-C", str(target), "ls-files", "--error-unmatch", rel], capture_output=True, text=True)
+        if r.returncode == 0:
+            out.append(f"note: git already tracks {rel}; .gitignore does not untrack it. "
+                       f"To stop tracking it (your copy stays): git -C {target} rm --cached {rel}")
+    return out
+
+
 def cmd_init(a):
     target = Path(a.dir).resolve()
-    picks = need_picks("init")
     need_own_key()
+    picks = load_picks()
+    if picks is None or a.repick:
+        local_settings(target)  # a broken settings.local.json stops init before the picker or --defaults saves picks
+        if not a.no_global:
+            read_global_settings()  # an invalid settings.json stops init before the picker saves anything
+        if picks is None and a.defaults:
+            save_validated({})
+            print(f"picks: wrote {picks_path()} (defaults: track only; change them later with track.py pick)")
+        else:
+            rc = run_picker(target, a.timeout, a.no_browser)
+            if rc != 0:
+                die(("picker closed or timed out. " if rc == 2 else f"picker failed (exit {rc}). ") + PICK_FALLBACKS, 2)
+    picks = need_picks("init")
+    if not a.no_global and picks["trust_line"]:
+        read_global_settings()  # invalid JSON stops init here, before any file is written
+    merge_settings(target, picks, dry_run=True)  # a broken settings.local.json stops init here too, before any write
     target.mkdir(parents=True, exist_ok=True)
     out = []
     for d in DOCS:
@@ -470,15 +787,9 @@ def cmd_init(a):
         with cm.open("a") as f:
             f.write(("" if old.endswith("\n") else "\n") + "\n" + block)
         out.append("appended track block to CLAUDE.md")
-    if (target / ".git").exists() or in_git_worktree(target):  # also a subfolder of a repo
-        gi = target / ".gitignore"
-        old = gi.read_text() if gi.exists() else ""
-        missing = [l for l in GITIGNORE_LINES if l not in old.splitlines()]
-        if missing:
-            with gi.open("a") as f:
-                f.write(("" if not old or old.endswith("\n") else "\n") + "\n".join(missing) + "\n")
-            out.append(f".gitignore: added {', '.join(missing)}")
+    out += update_gitignore(target)
     out += merge_settings(target, picks)
+    out += register_folder(target)
     if not a.no_global and picks["trust_line"]:
         out += add_trust_line(target)
     print("\n".join(out))
@@ -516,6 +827,18 @@ def load_folders():
     except ValueError as e:
         die(f"folders: {p} is not valid JSON ({e}); nothing written")
     return [f for f in data.get("folders", []) if isinstance(f, str)]
+
+
+def register_folder(target):
+    """Add <target> to folders.json (settings --all refreshes every registered folder)."""
+    have = load_folders()
+    t = str(Path(target).resolve())
+    if t in have:
+        return []
+    p = folders_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    write_json(p, {"folders": have + [t]})
+    return [f"folders: registered {t} in {p}"]
 
 
 def cmd_folders(a):
@@ -568,6 +891,23 @@ def cmd_picks(a):
         picks = load_picks()
         print(f"picks: {picks_path()}")
         print(json.dumps(picks, indent=2) if picks is not None else "not configured")
+        return
+    if a.action == "import":
+        src = a.file or a.source
+        if not src:
+            die("picks import: give the picks file to import")
+        try:
+            payload = json.loads(Path(src).read_text())
+        except (OSError, ValueError) as e:
+            die(f"picks import: cannot read {src} as JSON ({type(e).__name__}); nothing written")
+        if isinstance(payload, dict) and isinstance(payload.get("schema_version"), int) and payload["schema_version"] > PICKS_SCHEMA:
+            die(f"picks import: schema_version {payload['schema_version']} is newer than this track ({PICKS_SCHEMA}); nothing written")
+        picks, problems = validate_picks(payload, catalog(default_dir()), strict=False)
+        if picks is None:
+            die("picks import: " + "; ".join(problems) + "; nothing written")
+        out = save_validated(picks)
+        print("\n".join([f"picks: wrote {picks_path()} ({len(out['skills'])} skills, {len(out['plugins'])} plugins)"]
+                        + [f"  note: {n}" for n in problems]))
         return
     if a.action == "migrate":
         if not a.source:
@@ -752,7 +1092,11 @@ def cmd_probe(a):
         print("probe: WARN " + w)
     bad = []
     if init.get("permissionMode") != "auto":
-        bad.append("session did not start in auto mode")
+        if global_default_mode() == "auto":
+            bad.append("session did not start in auto mode")
+        else:  # the user does not run auto mode globally: nothing track did is wrong
+            print(f"probe: WARN session started in {init.get('permissionMode')!r} mode; "
+                  f"your global permissions.defaultMode is {global_default_mode()!r}, not 'auto'")
     if skills is not None:  # a commands-only skill (pause) shows under slash_commands, not skills
         off = {n for n, v in (s.get("skillOverrides") or {}).items() if v == "off"}
         if [n for n in skills if n in off]:
@@ -1098,10 +1442,20 @@ def main():
     ap = argparse.ArgumentParser(prog="track.py")
     sp = ap.add_subparsers(dest="verb", required=True)
     p = sp.add_parser("init"); p.add_argument("dir", nargs="?"); p.add_argument("--no-global", action="store_true")
+    p.add_argument("--defaults", action="store_true", help="with no picks yet: save track-only picks, no picker")
+    p.add_argument("--repick", action="store_true", help="open the picker even when picks exist")
+    p.add_argument("--timeout", type=int, help="picker timeout in seconds (default 600)")
+    p.add_argument("--no-browser", action="store_true", help="print the picker URL only")
     p.set_defaults(fn=cmd_init)
+    p = sp.add_parser("pick"); p.add_argument("dir", nargs="?")
+    p.add_argument("--timeout", type=int, help="seconds to wait for Save (default 600)")
+    p.add_argument("--no-browser", action="store_true", help="print the URL only"); p.set_defaults(fn=cmd_pick)
+    p = sp.add_parser("catalog"); p.add_argument("dir", nargs="?"); p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_catalog)
     p = sp.add_parser("settings"); p.add_argument("dir", nargs="?"); p.add_argument("--all", action="store_true")
     p.add_argument("--dry-run", action="store_true", help="print a diff, write nothing"); p.set_defaults(fn=cmd_settings)
-    p = sp.add_parser("picks"); p.add_argument("action", choices=["show", "migrate"])
+    p = sp.add_parser("picks"); p.add_argument("action", choices=["show", "migrate", "import"])
+    p.add_argument("file", nargs="?", help="import: the picks file")
     p.add_argument("--from", dest="source"); p.set_defaults(fn=cmd_picks)
     p = sp.add_parser("folders"); p.add_argument("action", choices=["add", "list"]); p.add_argument("dirs", nargs="*")
     p.add_argument("--from", dest="from_file"); p.set_defaults(fn=cmd_folders)

@@ -311,6 +311,88 @@ class TestExportMain(GateRepo):
         self.assertIn("refusing to replace", r.stdout)
 
 
+class TestExportParent(GateRepo):
+    """export-main --parent: the next public commit goes on top of origin's main (no force pushes)."""
+
+    def setUp(self):
+        super().setUp()
+        self.git("branch", "-m", "main", "wip")
+        self.bare = self.tmp / "public.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(self.bare)], check=True, env=self.env)
+        self.git("remote", "add", "origin", str(self.bare))
+        self.assertEqual(self.export().returncode, 0)  # first export: no parents, origin has no main yet
+        self.first = self.git("rev-parse", "main").stdout.strip()
+        self.git("push", "-q", "origin", "main:refs/heads/main")
+        self.git("update-ref", "-d", "refs/heads/main", self.first)
+
+    def export(self, *extra):
+        return subprocess.run([sys.executable, str(GATE), "export-main", "--from", "wip", "--message", "next", *extra],
+                              cwd=self.repo, env=self.env, capture_output=True, text=True)
+
+    def test_green_parent_mode_makes_one_parent_commit(self):
+        self.write("scripts/a.py", "x = 2\n")
+        self.write("junk/out.txt", "scratch\n")
+        self.commit("more")
+        r = self.export("--parent", self.first)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"parent {self.first}", r.stdout)
+        self.assertEqual(self.git("rev-list", "--parents", "-n1", "main").stdout.split()[1:], [self.first])
+        self.assertEqual(sorted(self.git("ls-tree", "-r", "--name-only", "main").stdout.split()), ["README.md", "scripts/a.py"])
+        meta = self.git("show", "-s", "--format=%an|%ae|%cn|%ce", "main").stdout.strip()
+        self.assertEqual(meta, f"{NAME}|{EMAIL}|{NAME}|{EMAIL}")
+        self.assertEqual(self.scan("main").returncode, 0)  # the full history, first commit included
+
+    def test_red_no_parent_refused_once_public_main_exists(self):
+        r = self.export()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("public history only grows", r.stdout)
+        self.assertEqual(self.git("rev-parse", "--verify", "--quiet", "main", ok=False).stdout, "")
+
+    def test_red_wrong_parent_refused(self):
+        self.write("scripts/a.py", "x = 3\n")
+        self.commit("more")
+        wip = self.git("rev-parse", "wip").stdout.strip()
+        r = self.export("--parent", wip)  # a real commit, but not origin's main
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is not origin's main", r.stdout)
+        self.assertEqual(self.git("rev-parse", "--verify", "--quiet", "main", ok=False).stdout, "")
+
+    def test_red_parent_history_with_non_public_path_refused(self):
+        # origin's main gains a commit whose history holds a non-public file
+        self.git("checkout", "-q", "-b", "dirty", self.first)
+        self.write("junk/out.txt", "scratch\n")
+        self.commit("dirty")
+        self.write("scripts/a.py", "x = 4\n")
+        self.git("rm", "-q", "junk/out.txt")
+        self.commit("clean again")
+        dirty = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("push", "-q", "origin", f"{dirty}:refs/heads/main")
+        self.git("checkout", "-q", "wip")
+        r = self.export("--parent", dirty)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("non-public path", r.stdout)
+        self.assertEqual(self.git("rev-parse", "--verify", "--quiet", "main", ok=False).stdout, "")
+
+    def test_red_f4_decoy_ref_does_not_pass_as_main(self):
+        self.git("checkout", "-q", "--orphan", "decoy")
+        self.commit("decoy")
+        decoy = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("checkout", "-q", "wip")
+        self.git("push", "-q", "origin", f"{decoy}:refs/heads/a/refs/heads/main")  # sorts before refs/heads/main
+        self.write("scripts/a.py", "x = 5\n")
+        self.commit("more")
+        r = self.export("--parent", decoy)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("is not origin's main", r.stdout)
+        r = self.export("--parent", self.first)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_red_unchanged_tree_refused(self):
+        r = self.export("--parent", self.first)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("nothing new", r.stdout)
+
+
 class TestPushPath(GateRepo):
     URL = "https://github.com/Ars-Paulina/Track.git"
 
@@ -381,6 +463,54 @@ class TestPushPath(GateRepo):
         env = dict(self.env, PUSH_SH_URL_CHECK_ONLY="1")
         r = subprocess.run(["sh", "scripts/push.sh", self.sha], cwd=self.repo, env=env, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
+
+    def ff_env(self):
+        """Point the public URL at a local bare repo for git reads (only this test's git config)."""
+        bare = self.tmp / "pub.git"
+        if not bare.exists():
+            subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True, env=self.env)
+        return bare, dict(self.env, PUSH_SH_FF_CHECK_ONLY="1", GIT_CONFIG_COUNT="1",
+                          GIT_CONFIG_KEY_0=f"url.{bare}.insteadOf", GIT_CONFIG_VALUE_0=self.URL)
+
+    def test_red_push_refuses_non_fast_forward(self):
+        bare, env = self.ff_env()
+        self.git("push", "-q", str(bare), f"{self.sha}:refs/heads/main")
+        self.git("checkout", "-q", "--orphan", "other")  # unrelated history, as a fresh orphan export would be
+        self.commit("orphan")
+        other = self.git("rev-parse", "HEAD").stdout.strip()
+        r = subprocess.run(["sh", "scripts/push.sh", other], cwd=self.repo, env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("not a fast-forward", r.stderr)
+        self.git("checkout", "-q", "main")
+        self.write("scripts/more.py", "y = 1\n")
+        self.commit("on top")
+        ahead = self.git("rev-parse", "HEAD").stdout.strip()
+        r = subprocess.run(["sh", "scripts/push.sh", ahead], cwd=self.repo, env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("fast-forward ok", r.stdout)
+
+    def test_red_f4_push_decoy_ref_does_not_pass_as_main(self):
+        bare, env = self.ff_env()
+        self.git("push", "-q", str(bare), f"{self.sha}:refs/heads/main")
+        self.git("checkout", "-q", "--orphan", "other")
+        self.commit("orphan")
+        other = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("push", "-q", str(bare), f"{other}:refs/heads/a/refs/heads/main")  # decoy names the orphan
+        r = subprocess.run(["sh", "scripts/push.sh", other], cwd=self.repo, env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("not a fast-forward", r.stderr)
+
+    def test_green_push_first_push_needs_no_parent(self):
+        _, env = self.ff_env()
+        r = subprocess.run(["sh", "scripts/push.sh", self.sha], cwd=self.repo, env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_red_push_never_forces(self):
+        text = (SCRIPTS / "push.sh").read_text()
+        self.assertNotIn("--force", text)
+        self.assertNotIn('"+', text)
+        self.assertNotIn(" +$", text)
+        self.assertIn("ff_check", text.split("token=")[0])  # checked before the token is fetched
 
     def test_green_c8_push_uses_real_gh_and_pinned_ref(self):
         text = (SCRIPTS / "push.sh").read_text()

@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Track: what stays on</title>
+<style nonce="{{NONCE}}">
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#e7e4df, #171513);
+  --panel: light-dark(#ffffff, #211e1b);
+  --ink: light-dark(#1d1a17, #ece7e0);
+  --mute: light-dark(#5b5650, #a59e95);
+  --rule: light-dark(#d3cec6, #3a3530);
+  --brick: light-dark(#c8371e, #ef6a4f);
+  --on: light-dark(#fbe9e5, #3a211b);
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink);
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 1100px; margin: 0 auto; padding: 0 20px 80px; }
+header { padding: 28px 0 8px; }
+h1 { font-size: 26px; margin: 0 0 6px; letter-spacing: -0.01em; }
+h2 { font-size: 18px; margin: 34px 0 8px; border-bottom: 2px solid var(--ink); padding-bottom: 4px; }
+p.lede, p.note { color: var(--mute); margin: 4px 0 10px; max-width: 75ch; }
+code { font: 13px ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+.bar { position: sticky; top: 0; z-index: 2; background: var(--bg); border-bottom: 1px solid var(--rule);
+  padding: 10px 0; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.bar input[type=search] { flex: 1 1 240px; padding: 8px 10px; border: 1px solid var(--rule); border-radius: 6px;
+  background: var(--panel); color: var(--ink); font: inherit; }
+button { font: inherit; padding: 8px 14px; border-radius: 6px; border: 1px solid var(--rule);
+  background: var(--panel); color: var(--ink); cursor: pointer; }
+button.primary { background: var(--brick); border-color: var(--brick); color: #fff; font-weight: 600; }
+button:disabled { opacity: 0.5; cursor: default; }
+#status { flex-basis: 100%; color: var(--mute); min-height: 1.4em; }
+#status.err { color: var(--brick); font-weight: 600; }
+#status.ok { color: var(--ink); font-weight: 600; }
+.modes { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; margin: 12px 0; }
+.modes div { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 8px 10px; }
+.modes b { display: block; }
+.modes span { color: var(--mute); font-size: 13px; }
+table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--rule); }
+th, td { text-align: left; vertical-align: top; padding: 7px 10px; border-bottom: 1px solid var(--rule); }
+th { font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--mute); }
+tr.kept td { background: var(--on); }
+td.desc { color: var(--mute); font-size: 13px; max-width: 48ch; }
+td.name { font-weight: 600; white-space: nowrap; }
+ul.sub { margin: 4px 0 0; padding-left: 18px; color: var(--mute); font-size: 13px; }
+.tag { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--rule);
+  color: var(--mute); margin-left: 6px; font-weight: 400; }
+.tag.warn { border-color: var(--brick); color: var(--brick); }
+label.opt { display: flex; gap: 10px; align-items: flex-start; background: var(--panel); border: 1px solid var(--rule);
+  border-radius: 6px; padding: 10px 12px; margin: 8px 0; }
+label.opt span small { display: block; color: var(--mute); }
+select { font: inherit; padding: 4px 6px; background: var(--panel); color: var(--ink); border: 1px solid var(--rule);
+  border-radius: 4px; }
+.hidden { display: none; }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Track: what stays on in tracked folders</h1>
+  <p class="lede">Pick the skills and plugins that stay on in folders that track sets up. Everything you leave off is
+  turned off in each tracked folder's <code>.claude/settings.local.json</code>; your other folders do not change.
+  Track itself always stays on. Save writes your picks; you can open this again later with <code>/track pick</code>.</p>
+  <p class="note" id="folder"></p>
+</header>
+
+<div class="bar">
+  <input type="search" id="q" placeholder="Filter skills and plugins" aria-label="Filter skills and plugins">
+  <button type="button" id="keep">Keep what I have now</button>
+  <button type="button" id="download">Download</button>
+  <button type="button" class="primary" id="save">Save</button>
+  <div id="status" role="status" aria-live="polite"></div>
+</div>
+
+<h2>Skills</h2>
+<div class="modes">
+  <div><b>On</b><span>Claude sees it and can use it; you can type /name.</span></div>
+  <div><b>Name only</b><span>Claude sees only the name, which costs less context; it can still load it.</span></div>
+  <div><b>User only</b><span>Only you can start it, by typing /name; Claude does not see it.</span></div>
+  <div><b>Off</b><span>Gone in tracked folders.</span></div>
+</div>
+<table id="skills"><thead><tr><th>Skill</th><th>What it does</th><th>On in your user settings now</th><th>In tracked folders</th></tr></thead><tbody></tbody></table>
+
+<h2>Plugins</h2>
+<p class="note">A plugin's skills and hooks go on and off with the plugin.</p>
+<table id="plugins"><thead><tr><th>Keep on</th><th>Plugin</th><th>What it does</th><th>On in your user settings now</th><th>Its skills and hooks</th></tr></thead><tbody></tbody></table>
+
+<h2>Hooks</h2>
+<p class="note">Read-only. Claude Code cannot turn single hooks off per folder: plugin hooks follow their plugin,
+and hooks in settings files stay on. The one switch below turns every hook off in tracked folders.</p>
+<label class="opt"><input type="checkbox" id="hooks_all_off"><span>Turn all hooks off in tracked folders
+<small>Off by default. This also hides your statusline, because Claude Code treats the statusline as a hook.</small></span></label>
+<table id="hooks"><thead><tr><th>Source</th><th>Event</th><th>Matcher</th><th>Script</th></tr></thead><tbody></tbody></table>
+
+<h2>Options</h2>
+<label class="opt"><input type="checkbox" id="trust_line"><span>Trust each tracked folder for auto mode
+<small>Adds one line per folder to <code>autoMode.environment</code> in your user settings.json, so auto mode treats
+work there as ordinary local dev work. Track prints the line and how to remove it.</small></span></label>
+<label class="opt"><input type="checkbox" id="session_end_writer"><span>Update the docs when a session ends
+<small>At the end of each session in a tracked folder, a short digest of the transcript goes to the model
+(a background <code>claude -p</code> run) to refresh the six docs. Off means you run <code>/track update</code> yourself.</small></span></label>
+</main>
+
+<script type="application/json" id="data">{{DATA}}</script>
+<script nonce="{{NONCE}}">
+"use strict";
+(function () {
+  const D = JSON.parse(document.getElementById("data").textContent);
+  const MODES = [["on", "On"], ["name-only", "Name only"], ["user-invocable-only", "User only"], ["off", "Off"]];
+  const state = { skills: {}, plugins: new Set(), hooks_all_off: false, trust_line: false, session_end_writer: false };
+  const status = document.getElementById("status");
+  let saved = false;
+
+  function el(tag, text, cls) {
+    const e = document.createElement(tag);
+    if (text !== undefined && text !== null) e.textContent = String(text);
+    if (cls) e.className = cls;
+    return e;
+  }
+  function say(text, kind) { status.textContent = text; status.className = kind || ""; }
+
+  function load(p) {
+    state.skills = {};
+    state.plugins = new Set();
+    if (p) {
+      for (const [n, m] of Object.entries(p.skills || {})) state.skills[n] = m;
+      for (const k of p.plugins || []) state.plugins.add(k);
+      state.hooks_all_off = !!p.hooks_all_off;
+      state.trust_line = !!p.trust_line;
+      state.session_end_writer = !!p.session_end_writer;
+    }
+  }
+
+  function render() {
+    const sb = document.querySelector("#skills tbody");
+    sb.replaceChildren();
+    for (const s of D.skills) {
+      const tr = el("tr");
+      tr.dataset.find = (s.name + " " + s.description).toLowerCase();
+      const name = el("td", s.name, "name");
+      if (s.kind !== "skill") name.appendChild(el("span", s.kind, "tag"));
+      tr.append(name, el("td", s.description, "desc"), el("td", s.on_in_user_settings ? "yes" : "no"));
+      const sel = el("select");
+      sel.setAttribute("aria-label", "Mode for " + s.name);
+      for (const [v, label] of MODES) {
+        const o = el("option", label);
+        o.value = v;
+        sel.appendChild(o);
+      }
+      sel.value = state.skills[s.name] || "off";
+      sel.addEventListener("change", () => {
+        if (sel.value === "off") delete state.skills[s.name]; else state.skills[s.name] = sel.value;
+        tr.classList.toggle("kept", sel.value !== "off");
+      });
+      tr.classList.toggle("kept", sel.value !== "off");
+      const td = el("td");
+      td.appendChild(sel);
+      tr.appendChild(td);
+      sb.appendChild(tr);
+    }
+
+    const pb = document.querySelector("#plugins tbody");
+    pb.replaceChildren();
+    for (const p of D.plugins) {
+      const tr = el("tr");
+      tr.dataset.find = (p.key + " " + p.description + " " + p.skills.join(" ")).toLowerCase();
+      const box = el("input");
+      box.type = "checkbox";
+      box.setAttribute("aria-label", "Keep " + p.key + " on");
+      const own = p.key === D.own_plugin;
+      box.checked = own || state.plugins.has(p.key);
+      if (p.locked) box.disabled = true;
+      box.addEventListener("change", () => {
+        if (box.checked) state.plugins.add(p.key); else state.plugins.delete(p.key);
+        tr.classList.toggle("kept", box.checked);
+      });
+      tr.classList.toggle("kept", box.checked);
+      const c0 = el("td");
+      c0.appendChild(box);
+      const name = el("td", p.key, "name");
+      if (p.locked) name.appendChild(el("span", "locked: " + p.locked, "tag"));
+      if (!p.installed) name.appendChild(el("span", "not installed", "tag warn"));
+      const sub = el("td");
+      if (p.skills.length || p.hooks.length) {
+        const ul = el("ul", null, "sub");
+        for (const s of p.skills) ul.appendChild(el("li", "skill: " + s));
+        for (const h of p.hooks) ul.appendChild(el("li", "hook: " + h.event + (h.matcher ? " (" + h.matcher + ")" : "") + " " + h.script));
+        sub.appendChild(ul);
+      } else {
+        sub.textContent = "none";
+      }
+      tr.append(c0, name, el("td", p.description, "desc"), el("td", p.on_in_user_settings ? "yes" : "no"), sub);
+      pb.appendChild(tr);
+    }
+
+    const hb = document.querySelector("#hooks tbody");
+    hb.replaceChildren();
+    for (const h of D.hooks) {
+      const tr = el("tr");
+      const src = el("td", h.source);
+      if (h.plugin) src.appendChild(el("span", h.plugin, "tag"));
+      if (h.locked) src.appendChild(el("span", "locked", "tag"));
+      tr.append(src, el("td", h.event), el("td", h.matcher || "any"), el("td", h.script));
+      hb.appendChild(tr);
+    }
+    if (!D.hooks.length) {
+      const tr = el("tr");
+      const td = el("td", "No hooks found.");
+      td.colSpan = 4;
+      tr.appendChild(td);
+      hb.appendChild(tr);
+    }
+
+    for (const k of ["hooks_all_off", "trust_line", "session_end_writer"]) {
+      const box = document.getElementById(k);
+      box.checked = state[k];
+      box.onchange = () => { state[k] = box.checked; };
+    }
+    filter();
+  }
+
+  function filter() {
+    const q = document.getElementById("q").value.trim().toLowerCase();
+    for (const tr of document.querySelectorAll("#skills tbody tr, #plugins tbody tr")) {
+      tr.classList.toggle("hidden", !!q && !tr.dataset.find.includes(q));
+    }
+  }
+
+  function picks() {
+    return {
+      skills: Object.assign({}, state.skills),
+      plugins: [...state.plugins].filter((k) => k !== D.own_plugin),
+      hooks_all_off: state.hooks_all_off,
+      trust_line: state.trust_line,
+      session_end_writer: state.session_end_writer,
+    };
+  }
+
+  async function save() {
+    if (saved) return;
+    document.getElementById("save").disabled = true;
+    say("Saving...");
+    try {
+      const r = await fetch("save", { method: "POST", headers: { "Content-Type": "application/json", "X-Track-Save": D.save_token },
+        body: JSON.stringify(picks()), credentials: "omit", cache: "no-store" });
+      const out = await r.json();
+      if (r.ok && out.ok) {
+        saved = true;
+        say("Saved. You can close this tab; track goes on in your terminal.", "ok");
+        for (const b of document.querySelectorAll("button, input, select")) b.disabled = true;
+        return;
+      }
+      say("Not saved: " + (out.errors || ["unknown error"]).join("; "), "err");
+    } catch (e) {
+      say("Not saved: track is no longer listening (it may have timed out). Use Download, then track.py picks import <file>.", "err");
+    }
+    document.getElementById("save").disabled = false;
+  }
+
+  document.getElementById("q").addEventListener("input", filter);
+  document.getElementById("save").addEventListener("click", save);
+  document.getElementById("keep").addEventListener("click", () => {
+    const now = { skills: {}, plugins: [], hooks_all_off: !!D.user_hooks_off,
+      trust_line: state.trust_line, session_end_writer: state.session_end_writer };
+    for (const s of D.skills) if (s.on_in_user_settings) now.skills[s.name] = "on";
+    for (const p of D.plugins) if (p.on_in_user_settings) now.plugins.push(p.key);
+    load(now);
+    render();
+    save();
+  });
+  document.getElementById("download").addEventListener("click", () => {
+    const blob = new Blob([JSON.stringify(Object.assign({ schema_version: 1 }, picks()), null, 2) + "\n"],
+      { type: "application/json" });
+    const a = el("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "track-picks.json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  });
+
+  document.getElementById("folder").textContent = "Folder: " + D.folder;
+  load(D.picks);
+  render();
+})();
+</script>
+</body>
+</html>

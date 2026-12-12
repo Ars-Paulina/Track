@@ -4,10 +4,11 @@ description: >-
   Set up and keep current six project tracking docs (STATE, ROADMAP, ARCHITECTURE, RESEARCH,
   CHANGELOG, DECISIONS) in a project folder. `/track init [dir]` creates them from best-practice
   templates, adds a CLAUDE.md block, writes a .claude/settings.local.json (plugins and skills off
-  except the user's keep list; hooks and the statusline stay on) and trusts the folder for auto mode. `/track update`
+  except the user's keep list; hooks and the statusline stay on) and, if the user picked it, trusts the folder for
+  auto mode. The first init opens a local picker for the keep list; `/track pick` reopens it. `/track update`
   refreshes the docs from this session. `/track` alone shows status and warns when STATE.md is stale.
   Use when the user asks to start or init a tracked project, or to update or check its tracking docs.
-argument-hint: "[init [dir] | update | status]"
+argument-hint: "[init [dir] | pick | update | status]"
 ---
 
 # /track
@@ -17,7 +18,7 @@ argument-hint: "[init [dir] | update | status]"
 
 ## init
 
-1. Run `$T init "$DIR"`. It never overwrites an existing doc; CLAUDE.md is append-only (block added once).
+1. Run `$T init "$DIR"` with Bash `run_in_background: true`, then read its output. With no picks yet it first opens the picker in the browser and prints `picker: open http://127.0.0.1:<port>/<token>/`: give the user that URL (it works only on this machine and loads once: a reload or a second tab gets "not found"; then stop the command and run it again) and wait for the command to exit; you are told when it does. Exit 2 = the picker timed out (10 minutes) or was closed: nothing was written; show the fallbacks it printed (`$T picks import <file>` for a downloaded picks file, `$T init --defaults "$DIR"` for track only) and stop. With picks present init does not open the picker; `$T init --repick "$DIR"` or `/track pick` (`$T pick "$DIR"`, run the same way) opens it again. init never overwrites an existing doc; CLAUDE.md is append-only (block added once). It also creates or extends `.gitignore` (track's lock and tmp files and the folder's `settings.local.json`), registers the folder for `settings --all`, and adds the auto-mode trust line only if the user picked it. If it prints a `git ... rm --cached` line, show it to the user; never run it yourself.
 2. Run `$T probe "$DIR"` (one cheap headless Haiku session in DIR): it turns off any plugin that still loads and reports what is left (plugins/hooks forced by managed settings cannot be turned off locally; `/doctor` is built in). It exits 1 if the session is not in auto mode, if a skill that settings turn off still loads, or if a skill on the keep list did not load. Show the FAIL line to the user; do not paper over it. A plugin listed under "set to false but still loaded" is forced on; that is expected. A `WARN ... repo top ... wins` line (probe and check) means the folder is inside a git repo whose top `.claude/settings.local.json` sets that skill or plugin differently; Claude Code uses the repo-top value. Show it to the user; never edit the repo-top file without their word.
 2b. Run `$T check "$DIR"`. Exit 1 → show the FAIL lines, fix, re-run.
 3. If the trust-line step failed with a permission denial, do not work around it: print the line
@@ -26,6 +27,10 @@ argument-hint: "[init [dir] | update | status]"
    (this one keeps its current setup). Hooks stay on (`disableAllHooks: false`), because turning them off also hides the statusline.
 
 Re-running init is safe (no changes on a second run). `$T settings "$DIR"` alone refreshes the skills-off list after new skills are installed. Keep list: the user's picks in `picks.json` in track's data dir (`$T picks show` prints the path and content). Track's own plugin key is always on; picked skills and plugins are written only when installed. If track says it is not configured, stop and tell the user. After the picks change, run `$T settings --all` (`--dry-run` first shows the diff for every registered folder). A plugin set to `true` or a skill set to `"on"` in the folder's settings.local.json is a folder opt-in: settings and probe keep it, check lists it as a note.
+
+## pick
+
+Run `$T pick "$DIR"` in the background as in init step 1, give the user the URL, wait for the exit. Then run `$T settings --all --dry-run`, show the diff, and run `$T settings --all` once the user agrees. Tell the user that un-ticking a skill or plugin does not turn off one that is already on (`"on"` or `true`) in a folder tracked before: settings keeps those as folder choices, so they have to be turned off in that folder's `.claude/settings.local.json` by hand.
 
 ## update
 
