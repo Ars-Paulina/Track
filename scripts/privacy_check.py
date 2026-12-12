@@ -8,7 +8,7 @@
                            first export (no public main yet); afterwards on top of the public main SHA
 
 What `scan` checks, for every commit reachable from SHA (the exact commit being pushed):
-  replace    any refs/replace/* ref fails; every git call runs with GIT_NO_REPLACE_OBJECTS=1
+  replace    any refs/replace/* ref fails; every git call runs with --no-replace-objects
   identity   author and committer name/email equal the expected public identity, exactly
   header     a commit header other than tree/parent/author/committer (mergetag, gpgsig, encoding, ...)
   message    the raw commit message, through the detectors below
@@ -68,12 +68,13 @@ class Fail(Exception):
     pass
 
 
-def git_env():
-    return dict(os.environ, GIT_NO_REPLACE_OBJECTS="1")
+# git's own --no-replace-objects flag replaces a GIT_NO_REPLACE_OBJECTS copy of the whole environment:
+# the child inherits the environment as it is, and this script never copies or walks it.
+GIT = ("git", "--no-replace-objects")
 
 
 def git(*args, input=None, check=True, raw=False):
-    r = subprocess.run(["git", *args], input=input, capture_output=True, env=git_env())
+    r = subprocess.run([*GIT, *args], input=input, capture_output=True)
     if check and r.returncode != 0:
         raise Fail(f"git {' '.join(args[:3])}: exit {r.returncode}: {r.stderr.decode(errors='replace')[-300:]}")
     return r.stdout if raw else r.stdout.decode(errors="replace")
@@ -163,8 +164,8 @@ def ignored_paths(paths):
     """Paths the repo's .gitignore rules exclude, checked by name (not by what the index holds)."""
     if not paths:
         return []
-    r = subprocess.run(["git", "check-ignore", "--no-index", "-z", "--stdin"], input="\x00".join(paths).encode(),
-                       capture_output=True, env=git_env())
+    r = subprocess.run([*GIT, "check-ignore", "--no-index", "-z", "--stdin"], input="\x00".join(paths).encode(),
+                       capture_output=True)
     if r.returncode not in (0, 1):
         raise Fail(f"git check-ignore: exit {r.returncode}: {r.stderr.decode(errors='replace')[-300:]}")
     return [p for p in r.stdout.decode(errors="replace").split("\x00") if p]
@@ -476,22 +477,23 @@ def cmd_export_main(a):
             shown = "(names hidden: no patterns file to redact them with)"
         print(f"export-main: not public, left out {len(drop)}: {shown}")
     idx = Path(git("rev-parse", "--git-dir").strip()).resolve() / "export-main.index"
-    env = dict(os.environ, GIT_INDEX_FILE=str(idx))
+    # `env NAME=value git ...` sets the one variable git needs and passes the rest through unread
+    with_idx = ("env", f"GIT_INDEX_FILE={idx}", "git")
     try:
-        subprocess.run(["git", "read-tree", "--empty"], env=env, check=True)
+        subprocess.run([*with_idx, "read-tree", "--empty"], check=True)
         for info, path in keep:
             mode, _, obj = info.split()
-            subprocess.run(["git", "update-index", "--add", "--cacheinfo", f"{mode},{obj},{path}"], env=env, check=True)
-        tree = subprocess.run(["git", "write-tree"], env=env, check=True, capture_output=True, text=True).stdout.strip()
+            subprocess.run([*with_idx, "update-index", "--add", "--cacheinfo", f"{mode},{obj},{path}"], check=True)
+        tree = subprocess.run([*with_idx, "write-tree"], check=True, capture_output=True, text=True).stdout.strip()
     finally:
         idx.unlink(missing_ok=True)
-    env_id = dict(os.environ, GIT_AUTHOR_NAME=IDENTITY[0], GIT_AUTHOR_EMAIL=IDENTITY[1],
-                  GIT_COMMITTER_NAME=IDENTITY[0], GIT_COMMITTER_EMAIL=IDENTITY[1])
+    with_id = ("env", f"GIT_AUTHOR_NAME={IDENTITY[0]}", f"GIT_AUTHOR_EMAIL={IDENTITY[1]}",
+               f"GIT_COMMITTER_NAME={IDENTITY[0]}", f"GIT_COMMITTER_EMAIL={IDENTITY[1]}", "git")
     if parent and git("rev-parse", f"{parent}^{{tree}}").strip() == tree:
         print("export-main: nothing new: the public files equal the parent's; refusing")
         return 1
-    commit = subprocess.run(["git", "commit-tree", tree, *(["-p", parent] if parent else []), "-m", a.message],
-                            env=env_id, check=True, capture_output=True, text=True).stdout.strip()
+    commit = subprocess.run([*with_id, "commit-tree", tree, *(["-p", parent] if parent else []), "-m", a.message],
+                            check=True, capture_output=True, text=True).stdout.strip()
     if git("rev-list", "--parents", "-n1", commit).split()[1:] != ([parent] if parent else []):
         print("export-main: commit parents are not as asked; refusing")
         return 1

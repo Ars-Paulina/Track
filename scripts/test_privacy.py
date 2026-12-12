@@ -342,6 +342,19 @@ class TestExportParent(GateRepo):
         self.assertEqual(meta, f"{NAME}|{EMAIL}|{NAME}|{EMAIL}")
         self.assertEqual(self.scan("main").returncode, 0)  # the full history, first commit included
 
+    def test_red_export_identity_ignores_caller_identity(self):
+        # a different identity in the caller's environment must not reach the public commit
+        self.write("scripts/a.py", "x = 3\n")
+        self.commit("more")
+        other = "Someone Else", "someone" + "@example.invalid"
+        env = dict(self.env, GIT_AUTHOR_NAME=other[0], GIT_AUTHOR_EMAIL=other[1],
+                   GIT_COMMITTER_NAME=other[0], GIT_COMMITTER_EMAIL=other[1])
+        r = subprocess.run([sys.executable, str(GATE), "export-main", "--from", "wip", "--message", "next",
+                            "--parent", self.first], cwd=self.repo, env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        meta = self.git("show", "-s", "--format=%an|%ae|%cn|%ce", "main").stdout.strip()
+        self.assertEqual(meta, f"{NAME}|{EMAIL}|{NAME}|{EMAIL}")
+
     def test_red_no_parent_refused_once_public_main_exists(self):
         r = self.export()
         self.assertEqual(r.returncode, 1)
