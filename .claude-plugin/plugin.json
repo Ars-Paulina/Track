@@ -1,6 +1,6 @@
 {
   "name": "track",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Keep six project tracking docs (STATE, ROADMAP, ARCHITECTURE, RESEARCH, CHANGELOG, DECISIONS) current, and pick which skills and plugins stay on in tracked folders.",
   "author": { "name": "Ars-Paulina" },
   "repository": "https://github.com/Ars-Paulina/Track",

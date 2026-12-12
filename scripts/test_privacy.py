@@ -10,6 +10,13 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parent
 GATE = SCRIPTS / "privacy_check.py"
 NAME, EMAIL = "Ars-Paulina", "229995162+Ars-Paulina" + "@users.noreply.github.com"
+
+# Test runs start from a few named variables, never a copy of the whole environment
+BASE_VARS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ", "USER", "GH_CONFIG_DIR")
+
+
+def base_env():
+    return {k: os.environ[k] for k in BASE_VARS if k in os.environ}
 TERM = "Zor" + "blax"            # a private project name
 HOMEP = "/ho" + "me/" + "alice"   # a home path
 UUID = "4cd2" + "3079" + "-1111-2222-3333-" + "4444" + "5555" + "6666"
@@ -30,7 +37,7 @@ class GateRepo(unittest.TestCase):
         bindir.mkdir()
         if GITLEAKS:  # the user wrapper reads $HOME, which the tests replace
             (bindir / "gitleaks").symlink_to(GITLEAKS)
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "CLAUDE_", "TRACK_", "PRIVACY_"))}
+        self.env = base_env()
         self.env.update(HOME=str(self.tmp / "home"), PRIVACY_PATTERNS=str(self.pat),
                         PRIVACY_PICKS=str(self.tmp / "picks.json"), TRACK_DATA_DIR=str(self.tmp / "data"),
                         GIT_AUTHOR_NAME=NAME, GIT_AUTHOR_EMAIL=EMAIL, GIT_COMMITTER_NAME=NAME,
@@ -778,7 +785,7 @@ class TestBuildPatterns(unittest.TestCase):
         if GITLEAKS:
             (bindir / "gitleaks").symlink_to(GITLEAKS)
         (self.tmp / "picks.json").write_text('{"skills": {"synth-one": "on"}, "plugins": ["synth-two@mk"]}')
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "CLAUDE_", "TRACK_", "PRIVACY_"))}
+        self.env = base_env()
         self.env.update(HOME=str(home), USER="u" + "ser9", TRACK_DATA_DIR=str(self.data),
                         PRIVACY_PICKS=str(self.tmp / "picks.json"), PATH=f"{bindir}:{os.environ['PATH']}",
                         GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME=NAME,

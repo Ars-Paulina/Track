@@ -194,11 +194,12 @@ def gitleaks(blobs, messages, terms_re):
             f.write_text(msg)
             where[str(f)] = f"message of commit {c[:12]}"
         report = Path(td) / "report.json"
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GITLEAKS_")}
-        r = subprocess.run([exe, "dir", str(root), "--config", str(cfg), "--ignore-gitleaks-allow",
+        # the two variables gitleaks reads for its config are unset so only --config applies;
+        # the rest of the environment passes through unread
+        r = subprocess.run(["env", "-u", "GITLEAKS_CONFIG", "-u", "GITLEAKS_CONFIG_TOML", exe, "dir", str(root), "--config", str(cfg), "--ignore-gitleaks-allow",
                             "--gitleaks-ignore-path", str(empty), "--no-banner", "--redact", "--exit-code", "3",
                             "--report-format", "json", "--report-path", str(report)],
-                           capture_output=True, text=True, env=env)
+                           capture_output=True, text=True)
         try:
             leaks = json.loads(report.read_text()) if r.returncode in (0, 3) else None
         except (OSError, ValueError):

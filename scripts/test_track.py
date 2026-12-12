@@ -7,6 +7,13 @@ TRACK = Path(__file__).resolve().parent / "track.py"
 DOCS = ["STATE", "ROADMAP", "ARCHITECTURE", "RESEARCH", "CHANGELOG", "DECISIONS"]
 GITIGNORE = [".track.lock", "*.md.*.tmp", ".claude/settings.local.json", ".claude/settings.local.json.bak"]
 
+# Test runs start from a few named variables, never a copy of the whole environment
+BASE_VARS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ", "USER", "GH_CONFIG_DIR")
+
+
+def base_env():
+    return {k: os.environ[k] for k in BASE_VARS if k in os.environ}
+
 
 def h(p):
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()
@@ -37,7 +44,7 @@ class Base(unittest.TestCase):
         self.data.mkdir()
         self.write_picks()
         (self.tmp / "home").mkdir()
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_", "TRACK_"))}
+        env = base_env()
         # HOME in tmp: a default path that slips past a seam lands here, never in the real config dir
         self.env = dict(env, HOME=str(self.tmp / "home"), TRACK_TEST="1", TRACK_GLOBAL_SETTINGS=str(self.glob),
                         TRACK_BACKUP_DIR=str(self.tmp / "backups"), TRACK_CLAUDE_HOME=str(ch),

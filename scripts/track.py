@@ -1406,10 +1406,10 @@ def cmd_session_end(a):
         dig.write_text(scrub_text(build_digest(a.transcript, DIGEST_MAX_CHARS)))
         base = work / "base.json"
         cmd_prepare(argparse.Namespace(dir=str(target), session=session, out=str(base)))
-        env = dict(os.environ, TRACK_CHILD="1")
-        r = subprocess.run([claude_bin(), "-p", "--model", "haiku",
+        # `env TRACK_CHILD=1` marks the child run; the rest of the environment passes through unread
+        r = subprocess.run(["env", "TRACK_CHILD=1", claude_bin(), "-p", "--model", "haiku",
                             "--output-format", "json", "--tools", ""],
-                           input=writer_prompt(target, dig), cwd=work, env=env, capture_output=True, text=True, timeout=180)
+                           input=writer_prompt(target, dig), cwd=work, capture_output=True, text=True, timeout=180)
         if r.returncode != 0:
             log(f"{tag} writer exit {r.returncode}: {(r.stderr or r.stdout)[-300:]}")
             return
