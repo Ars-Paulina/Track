@@ -511,7 +511,6 @@ def desired_settings(target, picks):
     ep[kp[0]] = True  # track's own key, even before any settings file lists it
     return {
         "disableAllHooks": bool(picks["hooks_all_off"]),  # default off: disableAllHooks also hides the statusline
-        "disableBundledSkills": True,
         "enabledPlugins": ep,
         "skillOverrides": overrides,
     }
@@ -542,8 +541,9 @@ def local_settings(target):
 
 
 def merge_settings(target, picks, dry_run=False):
-    """Merge our keys into .claude/settings.local.json. Our 4 keys win, except entries the folder turned on (opt_ins);
-    everything else is kept. A leftover bare "track" skill key is dropped (track is a plugin skill now).
+    """Merge our keys into .claude/settings.local.json. Our 3 keys win, except entries the folder turned on (opt_ins);
+    everything else is kept. A leftover bare "track" skill key is dropped (track is a plugin skill now), and so is
+    "disableBundledSkills": true (older versions wrote it; bundled skills stay on).
     dry_run: write nothing (no .bak, no mkdir) and add a unified diff of the file text."""
     path, current, old_text = local_settings(target)
     want = desired_settings(target, picks)
@@ -554,11 +554,13 @@ def merge_settings(target, picks, dry_run=False):
         want["skillOverrides"][k] = "on"
     merged = copy.deepcopy(current)
     changes = []
-    for k in ("disableAllHooks", "disableBundledSkills"):
-        if merged.get(k) != want[k]:
-            if k in merged:
-                changes.append(f"{k}: {merged.get(k)!r} -> {want[k]!r}")
-            merged[k] = want[k]
+    k = "disableAllHooks"
+    if merged.get(k) != want[k]:
+        if k in merged:
+            changes.append(f"{k}: {merged.get(k)!r} -> {want[k]!r}")
+        merged[k] = want[k]
+    if merged.get("disableBundledSkills") is True:
+        changes.append(f"disableBundledSkills: {merged.pop('disableBundledSkills')!r} -> removed")
     for k in ("enabledPlugins", "skillOverrides"):
         sub = merged.setdefault(k, {})
         for name, val in want[k].items():
@@ -957,8 +959,8 @@ def cmd_check(a):
         if s is not None:
             if s.get("disableAllHooks") is not bool(picks["hooks_all_off"]):
                 bad.append(f"disableAllHooks is not {str(bool(picks['hooks_all_off'])).lower()}")
-            if s.get("disableBundledSkills") is not True:
-                bad.append("disableBundledSkills is not true")
+            if s.get("disableBundledSkills") is True:
+                bad.append("disableBundledSkills is true, so bundled skills are off (run: track.py settings <dir>)")
             ep = s.get("enabledPlugins") or {}
             kept_plugins, kept_skills = opt_ins(s, picks)
             kp = keep_plugins(picks)

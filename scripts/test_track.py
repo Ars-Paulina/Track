@@ -84,7 +84,7 @@ class TestInit(Base):
         self.assertIn("<!-- track:start -->", (self.dir / "CLAUDE.md").read_text())
         s = json.loads((self.dir / ".claude/settings.local.json").read_text())
         self.assertIs(s["disableAllHooks"], False)
-        self.assertTrue(s["disableBundledSkills"])
+        self.assertNotIn("disableBundledSkills", s)  # bundled skills stay on
         self.assertEqual(s["enabledPlugins"], {"a@m": False, "b@m": False, "track@track": True})
         self.assertEqual(s["skillOverrides"], {"alpha": "off", "ask": "off", "deep-dive": "off", "pause": "on", "safe-commit": "on"})
         self.assertEqual(self.trust_count(), 1)
@@ -97,6 +97,32 @@ class TestInit(Base):
         self.run_t("init", self.dir)
         s = json.loads((self.dir / ".claude/settings.local.json").read_text())
         self.assertIs(s["disableAllHooks"], False)
+
+    def test_green_settings_removes_old_bundled_skills_off(self):
+        self.run_t("init", self.dir, "--no-global")
+        p = self.dir / ".claude" / "settings.local.json"
+        s = json.loads(p.read_text())
+        p.write_text(json.dumps({**s, "disableBundledSkills": True}))
+        r = self.run_t("settings", self.dir)
+        self.assertIn("changed disableBundledSkills: True -> removed", r.stdout)
+        self.assertEqual(json.loads(p.read_text()), s)
+
+    def test_edge_bundled_skills_false_is_left_alone(self):
+        self.run_t("init", self.dir, "--no-global")
+        p = self.dir / ".claude" / "settings.local.json"
+        p.write_text(json.dumps({**json.loads(p.read_text()), "disableBundledSkills": False}))
+        r = self.run_t("settings", self.dir)
+        self.assertIn("settings: unchanged", r.stdout)
+        self.assertIs(json.loads(p.read_text())["disableBundledSkills"], False)
+        self.assertIn("check: ok", self.run_t("check", self.dir).stdout)
+
+    def test_red_check_fails_on_leftover_bundled_skills_off(self):
+        self.run_t("init", self.dir, "--no-global")
+        p = self.dir / ".claude" / "settings.local.json"
+        p.write_text(json.dumps({**json.loads(p.read_text()), "disableBundledSkills": True}))
+        r = self.run_t("check", self.dir, ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("disableBundledSkills is true", r.stdout)
 
     def test_red_existing_doc_untouched(self):
         (self.dir / "STATE.md").write_text("my own notes\n")
@@ -1043,7 +1069,7 @@ class TestPicks(Base):
         self.assertEqual(self.settings()["skillOverrides"]["alpha"], "off")
 
     def test_green_cutover_mirror_diff_is_only_tracks_own_entries(self):
-        """A6 in small: a folder set up by the old skill, picks = the old constants -> only +own key, -bare track."""
+        """A6 in small: a folder set up by the old skill, picks = the old constants -> only +own key, -bare track, -bundled-off."""
         ch = Path(self.env["TRACK_CLAUDE_HOME"])
         for n in ("kappa", "sigma"):
             (ch / "skills" / n).mkdir(parents=True)
@@ -1067,10 +1093,12 @@ class TestPicks(Base):
         changed = [l for l in r.stdout.splitlines() if l[:1] in "+-" and not l.startswith(("+++", "---"))]
         self.assertEqual(sorted(changed), sorted(['-    "zed@zm": true', '+    "zed@zm": true,',
                                                   '+    "track@track": true', '-    "sigma": "on",',
-                                                  '-    "track": "on"', '+    "sigma": "on"']), r.stdout)
+                                                  '-    "track": "on"', '+    "sigma": "on"',
+                                                  '-  "disableBundledSkills": true,']), r.stdout)
         self.run_t("settings", "--all")
         new = json.loads(p.read_text())
         exp = json.loads(json.dumps(old))
+        del exp["disableBundledSkills"]
         exp["enabledPlugins"]["track@track"] = True
         del exp["skillOverrides"]["track"]
         self.assertEqual(new, exp)

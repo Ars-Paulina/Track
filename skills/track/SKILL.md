@@ -4,7 +4,7 @@ description: >-
   Set up and keep current six project tracking docs (STATE, ROADMAP, ARCHITECTURE, RESEARCH,
   CHANGELOG, DECISIONS) in a project folder. `/track init [dir]` creates them from best-practice
   templates, adds a CLAUDE.md block, writes a .claude/settings.local.json (plugins and skills off
-  except the user's keep list; hooks and the statusline stay on) and, if the user picked it, trusts the folder for
+  except the user's keep list; Claude Code's bundled skills, hooks and the statusline stay on) and, if the user picked it, trusts the folder for
   auto mode. The first init opens a local picker for the keep list; `/track pick` reopens it. `/track update`
   refreshes the docs from this session. `/track` alone shows status and warns when STATE.md is stale.
   Use when the user asks to start or init a tracked project, or to update or check its tracking docs.
@@ -24,7 +24,7 @@ argument-hint: "[init [dir] | pick | update | status]"
 3. If the trust-line step failed with a permission denial, do not work around it: print the line
    `trust_line` would add and ask the user to add it to `autoMode.environment` in their global `settings.json`.
 4. Tell the user: what was created/skipped, and that plugins/skills are off there from the NEXT session
-   (this one keeps its current setup). Hooks stay on (`disableAllHooks: false`), because turning them off also hides the statusline.
+   (this one keeps its current setup). Skills that come with Claude Code stay on. Hooks stay on (`disableAllHooks: false`), because turning them off also hides the statusline.
 
 Re-running init is safe (no changes on a second run). `$T settings "$DIR"` alone refreshes the skills-off list after new skills are installed. Keep list: the user's picks in `picks.json` in track's data dir (`$T picks show` prints the path and content). Track's own plugin key is always on; picked skills and plugins are written only when installed. If track says it is not configured, stop and tell the user. After the picks change, run `$T settings --all` (`--dry-run` first shows the diff for every registered folder). A plugin set to `true` or a skill set to `"on"` in the folder's settings.local.json is a folder opt-in: settings and probe keep it, check lists it as a note.
 
