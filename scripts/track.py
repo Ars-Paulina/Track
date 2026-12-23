@@ -24,7 +24,7 @@ Paths: config dir = $CLAUDE_CONFIG_DIR or ~/.claude; data dir = $TRACK_DATA_DIR 
 Seams (tests): TRACK_GLOBAL_SETTINGS, TRACK_BACKUP_DIR, TRACK_CLAUDE_HOME, TRACK_CLAUDE_BIN,
 TRACK_PROJECTS_DIR. With TRACK_TEST=1, refuses to touch the real global settings.json or data dir.
 """
-import argparse, copy, datetime, fcntl, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
+import argparse, copy, datetime, fcntl, functools, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 from typing import NoReturn
 
@@ -1407,8 +1407,8 @@ def as_of_path(target):
 
 
 def docs_as_of(target):
-    """The moment the folder's docs are current up to. A worker's own write counts as the end of the session it
-    digested, not as the time of the write; any other write (an in-session update, a hand edit) counts as its mtime."""
+    """The moment the folder's docs are current up to. A worker's own write counts as the last message of the
+    session it digested, not as the time of the write; any other write (an in-session update, a hand edit) counts as its mtime."""
     rec = read_json_quiet(as_of_path(target)) or {}
     known = rec.get("docs") or {}
     times = [rec.get("as_of") or 0]
@@ -1416,7 +1416,7 @@ def docs_as_of(target):
         p = Path(target) / f"{d}.md"
         if p.exists() and sha(p) != known.get(d):
             times.append(p.stat().st_mtime)
-    return max(times)
+    return min(max(times), time.time())  # a doc dated in the future must not make every later session look old
 
 
 # Pending sessions, one job file each: <data dir>/pending/<end in ms>-<session>.json, written before a worker starts (by
@@ -1427,11 +1427,44 @@ def pending_dir():
     return data_dir() / "pending"
 
 
-def add_job(target, session, transcript):
-    ended = time.time()
-    pending_dir().mkdir(parents=True, exist_ok=True)
-    write_json(pending_dir() / f"{int(ended * 1000)}-{session}.json",
-               {"cwd": str(target), "session": session, "transcript": str(transcript), "ended": ended})
+def new_job(target, session, transcript):
+    return {"cwd": str(target), "session": session, "transcript": str(transcript), "ended": time.time()}
+
+
+def add_job(job):
+    pending_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_json(pending_dir() / f"{int(job['ended'] * 1000)}-{job['session']}.json", job)
+
+
+@functools.lru_cache(maxsize=None)
+def last_message(transcript, _mtime):
+    """Epoch seconds of the newest message in the conversation (tool results count), or None if none has a time.
+    Slash-command records do not count: closing an idle session with /exit writes one."""
+    newest = None
+    with open(transcript, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                d = json.loads(line)
+                if d.get("type") not in ("user", "assistant") or d.get("isMeta") or d.get("isSidechain"):
+                    continue
+                c = (d.get("message") or {}).get("content")
+                text = c if isinstance(c, str) else "".join(b.get("text") or "" for b in (c or [])[:1])
+                if d["type"] == "user" and re.match(r"\s*<(command-name|command-message|local-command-[a-z]+)>", text):
+                    continue
+                t = datetime.datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp()
+            except (ValueError, KeyError, AttributeError, TypeError, OverflowError):
+                continue
+            newest = t if newest is None else max(newest, t)
+    return newest
+
+
+def known_until(job):
+    """How recent the session's content is: its last message, not its close. An idle session may close days later."""
+    try:
+        last = last_message(job["transcript"], os.stat(job["transcript"]).st_mtime_ns)
+    except OSError:
+        last = None  # run_job deals with a transcript it cannot read
+    return min(job["ended"], time.time() if last is None else last, time.time())
 
 
 def set_aside(path, tag, why):
@@ -1443,16 +1476,17 @@ def set_aside(path, tag, why):
 
 
 def pending_queue():
-    """[(path, job)] of every readable job, oldest session end first."""
+    """[(path, job)] of every readable job, in the order the sessions closed."""
     out = []
     for p in pending_dir().glob("*.json"):
         try:
             job = json.loads(p.read_text())
             job["cwd"], job["session"] = str(Path(job["cwd"]).resolve()), clean_sid(job["session"])
             job["transcript"], job["ended"] = str(job["transcript"]), float(job["ended"])
+            job["attempts"], job["retry_after"] = int(job.get("attempts", 0)), float(job.get("retry_after", 0))
         except FileNotFoundError:
             continue  # another worker just finished it
-        except (OSError, ValueError, KeyError, TypeError) as e:
+        except (OSError, ValueError, KeyError, TypeError, OverflowError) as e:
             set_aside(p, "session-end", f"unreadable job ({type(e).__name__})")
             continue
         out.append((p, job))
@@ -1460,14 +1494,14 @@ def pending_queue():
 
 
 def next_job(target):
-    """The oldest job of this folder that may run now. Drops a job when the same session has ended again since:
+    """The job of this folder that may run now and whose session has the oldest last message. Drops a job when the same session has ended again since:
     the later job reads the same transcript, further on. Call with the folder lock held."""
     mine = [(p, j) for p, j in pending_queue() if j["cwd"] == str(target)]
     last = {j["session"]: p for p, j in mine}
-    for p, j in mine:
+    for p, j in sorted(mine, key=lambda x: known_until(x[1])):
         if last[j["session"]] != p:
             p.unlink(missing_ok=True)
-        elif j.get("retry_after", 0) <= time.time():
+        elif j["retry_after"] <= time.time():
             return p, j
     return None
 
@@ -1489,19 +1523,25 @@ def run_folder(target, wait):
 
 def run_job(target, path, job):
     tag = f"session-end {target}: [{job['session'][:8]}]"
-    tries = job.get("attempts", 0)
+    tries = job["attempts"]
     state = target / "STATE.md"
     if tries >= MAX_ATTEMPTS:  # each start was killed before it could report
         return set_aside(path, tag, f"{tries} attempts")
-    if not Path(job["transcript"]).exists():
-        return set_aside(path, tag, "transcript is gone")
-    if not state.exists() or MARKER not in state.read_text():
-        return set_aside(path, tag, "folder has no track docs any more")
-    if covered(job, tag):
-        return path.unlink(missing_ok=True)
-    job["attempts"] = tries + 1  # counted before the run, so a killed run counts too
-    write_json(path, job)
-    if run_writer(job, target, tag):
+    done = False
+    try:
+        if not Path(job["transcript"]).exists():
+            return set_aside(path, tag, "transcript is gone")
+        if not state.exists() or MARKER not in state.read_text(errors="replace"):
+            return set_aside(path, tag, "folder has no track docs any more")
+        if covered(job, tag):
+            return path.unlink(missing_ok=True)
+        job["attempts"] = tries + 1  # counted before the run, so a killed run counts too
+        write_json(path, job)
+        done = run_writer(job, target, tag)
+    except Exception as e:  # one bad job must not hold up the rest of the queue: it counts as an attempt
+        log(f"{tag} error {type(e).__name__}: {str(e)[:300]}")
+        job["attempts"] = tries + 1
+    if done:
         path.unlink(missing_ok=True)
     elif job["attempts"] >= MAX_ATTEMPTS:
         set_aside(path, tag, f"{job['attempts']} attempts")
@@ -1542,7 +1582,15 @@ def cmd_session_end(a):
     if not (picks and picks["session_end_writer"]):
         log(f"{tag} skipped: session-end writer is off in picks")
         return
-    add_job(target, session, a.transcript)
+    job = new_job(target, session, a.transcript)
+    try:
+        add_job(job)
+    except OSError as e:
+        log(f"{tag} could not queue the job ({type(e).__name__}: {str(e)[:200]}); running it without a retry")
+        with Lock(folder_lock(target)):
+            if not covered(job, tag):
+                run_writer(job, target, tag)
+        return
     run_folder(target, wait=True)
 
 
@@ -1568,7 +1616,8 @@ def run_writer(job, target, tag):
         base = work / "base.json"
         cmd_prepare(argparse.Namespace(dir=str(target), session=session, out=str(base)))
         current = docs_as_of(target)  # after prepare: a doc written later than this makes apply refuse
-        late = current > job["ended"]
+        ended = known_until(job)
+        late = current > ended
         # `env TRACK_CHILD=1` marks the child run; the rest of the environment passes through unread
         r = subprocess.run(["env", "TRACK_CHILD=1", claude_bin(), "-p", "--model", "haiku",
                             "--output-format", "json", "--tools", ""],
@@ -1588,6 +1637,8 @@ def run_writer(job, target, tag):
         if held:
             log(f"{tag} docs are newer than this session: left {', '.join(held)} alone")
         if not docs:
+            if late:  # remember what was seen, or a doc with a future date would hold back every later session too
+                write_json(as_of_path(target), {"as_of": current, "docs": json.loads(base.read_text())["base"]})
             log(f"{tag} no changes (writer returned no docs)" if not held else f"{tag} nothing else to write")
             return True
         for p in target.glob(f"*.md.{session}.tmp"):  # left by an attempt that was refused or killed
@@ -1595,7 +1646,7 @@ def run_writer(job, target, tag):
         for name, text in docs.items():
             (target / f"{name}.md.{session}.tmp").write_text(text)
         code, msgs = do_apply(target, session, base, require_done=False,  # tmps written above, in one go
-                              as_of=max(current, job["ended"]))
+                              as_of=max(current, ended))
         log(f"{tag} apply exit {code}: {' | '.join(msgs)}")
         return code == 0
     except Exception as e:  # never crash silently: log it

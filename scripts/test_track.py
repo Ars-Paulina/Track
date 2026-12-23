@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Self-check for track.py. Run: python3 scripts/test_track.py"""
-import hashlib, json, os, re, signal, socket, subprocess, sys, tempfile, time, unittest
+import hashlib, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 
 TRACK = Path(__file__).resolve().parent / "track.py"
@@ -813,8 +813,16 @@ class TestSessionEndRerun(Base):
         b.chmod(0o755)
         self.env["TRACK_CLAUDE_BIN"] = str(b)
 
-    def transcript(self, sid):
+    def transcript(self, sid, last=None):
         tr = self.tmp / f"{sid}.jsonl"
+        stamp = lambda t: time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(t))
+        if last:  # last message at `last`, then the /exit record that closing it by hand adds now
+            tr.write_text("\n".join(json.dumps(m) for m in [
+                {"type": "user", "timestamp": stamp(last - 60), "message": {"role": "user", "content": f"TOK-{sid} hello"}},
+                {"type": "assistant", "timestamp": stamp(last), "message": {"role": "assistant", "content": [{"type": "text", "text": "done"}]}},
+                {"type": "user", "timestamp": stamp(time.time()), "message": {"role": "user", "content": "<command-name>/exit</command-name>"}},
+            ]) + "\n")
+            return tr
         # padded past the hook's tiny-session gate
         tr.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": f"TOK-{sid} " + "x " * 3000}}) + "\n")
         return tr
@@ -857,10 +865,10 @@ class TestSessionEndRerun(Base):
     def queued(self, kind="json"):
         return sorted((self.data / "pending").glob(f"*.{kind}"))
 
-    def queue(self, sid, ended):
+    def queue(self, sid, ended, last=None):
         (self.data / "pending").mkdir(exist_ok=True)
         p = self.data / "pending" / f"{int(ended * 1000)}-{sid}.json"
-        p.write_text(json.dumps({"cwd": str(self.dir), "session": sid, "transcript": str(self.transcript(sid)), "ended": ended}))
+        p.write_text(json.dumps({"cwd": str(self.dir), "session": sid, "transcript": str(self.transcript(sid, last)), "ended": ended}))
         return p
 
     def docs_written_at(self, t):
@@ -945,6 +953,115 @@ class TestSessionEndRerun(Base):
         self.run_t("run-pending")
         self.assertIn("second try", self.doc("CHANGELOG"))
         self.assertEqual((self.doc("STATE"), live.read_text(), self.queued()), (before, "half", []))
+
+    def test_red_idle_session_closed_late_leaves_newer_state_alone(self):
+        self.token_writer()
+        now = time.time()
+        self.docs_written_at(now - 86400)
+        self.queue("idle", now - 5, last=now - 3 * 86400)
+        before = self.doc("STATE")
+        self.run_t("run-pending")
+        self.assertEqual(self.doc("STATE"), before, self.log.read_text())
+        self.assertIn("TOK-idle", self.doc("CHANGELOG"))
+
+    def test_red_queue_order_is_last_message_not_close(self):
+        self.token_writer()
+        now = time.time()
+        self.docs_written_at(now - 9000)
+        self.queue("new", now - 20, last=now - 100)  # closed first, used last
+        self.queue("old", now - 10, last=now - 5000)
+        self.run_t("run-pending")
+        self.assertEqual(self.calls(), ["TOK-old", "TOK-new"])
+        self.assertIn("TOK-old\n", self.doc("STATE"))
+        self.assertIn("TOK-new\n", self.doc("STATE"))
+
+    def test_red_doc_dated_in_the_future_does_not_hold_back_later_sessions(self):
+        for name, reply in (("with a changelog entry", None), ("with nothing else to write", "{}")):
+            with self.subTest(name):
+                future = time.time() + 30 * 86400
+                self.docs_written_at(time.time() - 500)
+                (self.dir / "ROADMAP.md").write_text(self.doc("ROADMAP") + f"- {name}\n")
+                os.utime(self.dir / "ROADMAP.md", (future, future))
+                self.token_writer() if reply is None else self.stub(reply)
+                self.queue("one", time.time())
+                self.run_t("run-pending")
+                self.token_writer()
+                time.sleep(0.01)
+                sid = "two" if reply is None else "three"
+                self.queue(sid, time.time())
+                self.run_t("run-pending")
+                self.assertIn(f"TOK-{sid}\n", self.doc("STATE"), self.log.read_text())
+
+    def bad_job_then_good(self, bad):
+        """Queue a job that breaks (older) and a good one; the good one must still run in the same pass."""
+        self.token_writer()
+        now = time.time()
+        self.docs_written_at(now - 500)
+        p = self.queue("bad", now - 100)
+        bad(p)
+        self.queue("good", now)
+        self.run_t("run-pending")
+        self.assertIn("TOK-good", self.calls(), self.log.read_text())
+        return p
+
+    def test_red_unreadable_transcript_does_not_block_the_queue(self):
+        shut = self.tmp / "shut"
+        def bad(p):
+            shut.mkdir()
+            (shut / "t.jsonl").write_text("{}")
+            p.write_text(json.dumps({**json.loads(p.read_text()), "transcript": str(shut / "t.jsonl")}))
+            shut.chmod(0)
+        try:
+            p = self.bad_job_then_good(bad)
+        finally:
+            shut.chmod(0o700)
+        self.assertEqual(json.loads(p.read_text())["attempts"], 1)
+
+    def test_red_wrong_types_in_a_job_do_not_block_the_queue(self):
+        for field, value in (("attempts", "x"), ("attempts", None), ("retry_after", "soon"), ("retry_after", [])):
+            with self.subTest(field=field, value=value):
+                (self.tmp / "calls").unlink(missing_ok=True)
+                p = self.bad_job_then_good(lambda p: p.write_text(json.dumps({**json.loads(p.read_text()), field: value})))
+                self.assertFalse(p.exists())
+                self.assertTrue(p.with_suffix(".failed").exists())
+
+    def test_red_state_not_utf8_uses_up_attempts(self):
+        (self.dir / "STATE.md").write_bytes((self.dir / "STATE.md").read_bytes() + b"caf\xe9\n")
+        paths = [self.queue(s, time.time()) for s in ("a", "b")]
+        self.run_t("run-pending")
+        self.assertEqual([json.loads(p.read_text()).get("attempts") for p in paths], [1, 1], self.log.read_text())
+
+    def test_red_pending_folder_not_writable_still_saves(self):
+        self.token_writer()
+        (self.data / "pending").mkdir()
+        (self.data / "pending").chmod(0o500)
+        try:
+            self.hook(stdin=json.dumps({"cwd": str(self.dir), "session_id": "sx", "transcript_path": str(self.transcript("sx"))}))
+            self.wait_for(lambda: self.log.exists() and re.search("apply exit|Error", self.log.read_text()), "the worker")
+        finally:
+            (self.data / "pending").chmod(0o700)
+        self.wait_for(lambda: "TOK-sx" in self.doc("STATE"), "STATE")
+        self.assertIn("could not queue the job", self.log.read_text())
+
+    def test_red_job_files_are_private(self):
+        self.token_writer("(tmp / 'modes').write_text(' '.join(oct(p.stat().st_mode & 0o777) for p in "
+                          "[tmp / 'data' / 'pending', *(tmp / 'data' / 'pending').glob('*.json')]))")
+        for how in ("hook", "verb"):
+            with self.subTest(how):
+                shutil.rmtree(self.data / "pending", ignore_errors=True)
+                (self.tmp / "modes").unlink(missing_ok=True)
+                if how == "verb":
+                    self.run_t("session-end", "--transcript", self.transcript("v"), "--cwd", self.dir, "--session", "v")
+                    self.assertEqual((self.tmp / "modes").read_text(), "0o700 0o600")
+                    continue
+                no_python = self.tmp / "nopy"  # keep the job as the hook wrote it: the "worker" does nothing
+                no_python.mkdir()
+                (no_python / "python3").write_text("#!/bin/sh\n")
+                (no_python / "python3").chmod(0o755)
+                self.hook(stdin=json.dumps({"cwd": str(self.dir), "session_id": "h", "transcript_path": str(self.transcript("h"))}),
+                          PATH=f"{no_python}:{self.env['PATH']}")
+                modes = [oct(p.stat().st_mode & 0o777) for p in [self.data / "pending", *self.queued()]]
+                self.assertEqual(modes, ["0o700", "0o600"])
 
     def test_edge_session_that_ended_twice_runs_once(self):
         self.token_writer()

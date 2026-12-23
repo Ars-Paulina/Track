@@ -91,9 +91,9 @@ function startWorker(args) {
 }
 
 function writeJob(job) {
-  fs.mkdirSync(PENDING, { recursive: true });
+  fs.mkdirSync(PENDING, { recursive: true, mode: 0o700 });
   const file = path.join(PENDING, job.ended_ms + "-" + job.session + ".json");
-  fs.writeFileSync(file + ".tmp", JSON.stringify({ cwd: job.cwd, session: job.session, transcript: job.transcript, ended: job.ended_ms / 1000 }));
+  fs.writeFileSync(file + ".tmp", JSON.stringify({ cwd: job.cwd, session: job.session, transcript: job.transcript, ended: job.ended_ms / 1000 }), { mode: 0o600 });
   fs.renameSync(file + ".tmp", file);
 }
 
