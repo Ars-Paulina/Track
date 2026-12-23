@@ -1378,6 +1378,14 @@ def log(msg):
         f.write(f"{datetime.datetime.now().isoformat()} {msg}\n")
 
 
+def folder_lock(target):
+    """Lock file that serialises the session-end workers of one folder. It lives in the data dir, so tracked folders
+    need no new ignore line, and it is not .track.lock: do_apply takes that one itself while this one is held."""
+    d = data_dir() / "locks"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / (hashlib.sha256(str(target).encode()).hexdigest()[:16] + ".lock")
+
+
 def writer_prompt(target, digest_path):
     rules = (SKILL_DIR / "writer.md").read_text()
     docs = "\n\n".join(f"===== {d}.md =====\n{(Path(target) / f'{d}.md').read_text()}"
@@ -1402,10 +1410,17 @@ def cmd_session_end(a):
     if gap is not None and gap <= APPLIED_GRACE:
         log(f"{tag} skipped: in-session /track update already covers it (transcript ended {max(0, int(gap))}s after it)")
         return
+    # From prepare to apply, one worker per folder: parallel closes queue here, and each reads the last one's docs
+    with Lock(folder_lock(target)):
+        run_writer(a.transcript, target, session, tag)
+
+
+def run_writer(transcript, target, session, tag):
+    """One writer pass over a transcript: digest, model call, apply. Every outcome is logged."""
     work = Path(tempfile.mkdtemp(prefix="track-"))
     try:
         dig = work / "digest.md"
-        dig.write_text(scrub_text(build_digest(a.transcript, DIGEST_MAX_CHARS)))
+        dig.write_text(scrub_text(build_digest(transcript, DIGEST_MAX_CHARS)))
         base = work / "base.json"
         cmd_prepare(argparse.Namespace(dir=str(target), session=session, out=str(base)))
         # `env TRACK_CHILD=1` marks the child run; the rest of the environment passes through unread

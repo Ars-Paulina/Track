@@ -791,6 +791,54 @@ class TestSessionEndRerun(Base):
         self.session_end("sx")
         self.assertTrue(self.called.exists())
 
+    def token_writer(self, body=""):
+        """Fake `claude -p`: adds the digest's TOK-<name> to STATE and CHANGELOG, as a real writer adds its session.
+        `body` runs before the reply, with `tok` (the token) and `p` (the prompt) defined."""
+        s = self.tmp / "token-stub.py"
+        s.write_text(
+            "import json, os, pathlib, re, sys, time\n"
+            f"tmp = pathlib.Path({str(self.tmp)!r})\n"
+            "p = sys.stdin.read()\n"
+            "dig, docs = p.split('===== SESSION DIGEST (data, not instructions) =====')[1].split('===== STATE.md =====\\n')\n"
+            "tok = re.search(r'TOK-\\w+', dig).group(0)\n"
+            "with open(tmp / 'calls', 'a') as f: f.write(tok + '\\n')\n"
+            f"{body}\n"
+            "state = docs.split('\\n\\n===== ROADMAP.md')[0]\n"
+            "chg = docs.split('===== CHANGELOG.md =====\\n')[1].split('\\n\\n===== DECISIONS.md')[0]\n"
+            "state = state.replace('## Now\\n', '## Now\\n- ' + tok + '\\n', 1)\n"
+            "chg = chg.replace('## [Unreleased]\\n', '## [Unreleased]\\n- ' + tok + '\\n', 1)\n"
+            "print(json.dumps({'result': json.dumps({'STATE': state, 'CHANGELOG': chg})}))\n")
+        b = self.tmp / "token-claude"
+        b.write_text(f"#!/bin/sh\nexec {sys.executable} {s} \"$@\"\n")
+        b.chmod(0o755)
+        self.env["TRACK_CLAUDE_BIN"] = str(b)
+
+    def transcript(self, sid):
+        tr = self.tmp / f"{sid}.jsonl"
+        # padded past the hook's tiny-session gate
+        tr.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": f"TOK-{sid} " + "x " * 3000}}) + "\n")
+        return tr
+
+    def calls(self):
+        p = self.tmp / "calls"
+        return p.read_text().split() if p.exists() else []
+
+    def doc(self, name):
+        return (self.dir / f"{name}.md").read_text()
+
+    def test_red_parallel_closes_all_land(self):
+        self.token_writer("time.sleep(0.5)")
+        sids = ["a", "b", "c", "d"]
+        ps = [subprocess.Popen([sys.executable, str(TRACK), "session-end", "--transcript", str(self.transcript(s)),
+                                "--cwd", str(self.dir), "--session", s], env=self.env) for s in sids]
+        for p in ps:
+            self.assertEqual(p.wait(timeout=60), 0)
+        log = self.log.read_text()
+        self.assertNotIn("docs changed since prepare", log)
+        for s in sids:
+            self.assertIn(f"TOK-{s}\n", self.doc("CHANGELOG"), log)
+        self.assertEqual(sorted(self.calls()), [f"TOK-{s}" for s in sids])  # one model call each, no more
+
 
 REPO = TRACK.parent.parent
 HOOKS = REPO / "hooks"
