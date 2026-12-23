@@ -1,11 +1,15 @@
 #!/usr/bin/env node
 "use strict";
 /**
- * track-session-end.js — SessionEnd hook of the track plugin.
+ * track-session-end.js — SessionEnd hook of the track plugin; with the
+ * argument `replay` it is the SessionStart hook.
  *
  * When a session ends in a folder that has /track docs (STATE.md with the
  * track:v1 marker) and hooks are on there, spawn a detached worker
- * (track.py session-end) that refreshes the docs with a no-tools Haiku call.
+ * (track.py run-pending) that refreshes the docs with a no-tools Haiku call.
+ * The job is written to <data dir>/pending first and removed by the worker
+ * when done, so a worker killed by a shutdown leaves its job behind. `replay`
+ * starts a worker for whatever is left over, in any folder.
  * /track init leaves hooks on, so this also fires in init'ed folders.
  * Older init'ed folders may still have hooks off; /pause and /track update
  * cover those.
@@ -31,6 +35,8 @@ const LOG = path.join(CONFIG_DIR, "logs", "track.log");
 const TRACK_PY = path.join(__dirname, "..", "scripts", "track.py"); // bundled next to this hook
 // Same data-dir rule as track.py data_dir() and write-shim.js.
 const DATA_DIR = process.env.TRACK_DATA_DIR || path.join(CONFIG_DIR, "track");
+
+const PENDING = path.join(DATA_DIR, "pending"); // job format: see "Pending sessions" in track.py
 
 /** True only when the user picked the session-end writer (picks.json session_end_writer: true). */
 function writerPicked() {
@@ -80,10 +86,33 @@ function trackedDir(cwd) {
   return null;
 }
 
+function startWorker(args) {
+  spawn("python3", [TRACK_PY, ...args], { detached: true, stdio: "ignore" }).unref();
+}
+
+function writeJob(job) {
+  fs.mkdirSync(PENDING, { recursive: true });
+  const file = path.join(PENDING, job.ended_ms + "-" + job.session + ".json");
+  fs.writeFileSync(file + ".tmp", JSON.stringify({ cwd: job.cwd, session: job.session, transcript: job.transcript, ended: job.ended_ms / 1000 }));
+  fs.renameSync(file + ".tmp", file);
+}
+
+/** SessionStart: run what a killed or failed worker left. Prints nothing: stdout would go into the session. */
+function replay() {
+  let queued = [];
+  try {
+    queued = fs.readdirSync(PENDING).filter((f) => f.endsWith(".json"));
+  } catch (_e) { /* nothing was ever queued */ }
+  if (!queued.length || !writerPicked() || isHeadlessSession()) return;
+  if (process.env.TRACK_HOOK_NO_SPAWN === "1") return log("would-replay " + queued.length);
+  startWorker(["run-pending"]);
+}
+
 let raw = "";
 process.stdin.on("data", (d) => (raw += d));
 process.stdin.on("end", () => {
   try {
+    if (process.argv[2] === "replay") return replay();
     const p = JSON.parse(raw || "{}");
     const dir = trackedDir(p.cwd || process.cwd());
     if (!dir) return; // untracked folder: no behavior change
@@ -93,9 +122,15 @@ process.stdin.on("end", () => {
     const tr = p.transcript_path;
     if (!SESSION_ID_RE.test(sid) || !tr || !fs.existsSync(tr)) return log("skip-bad-input " + dir);
     if (fs.statSync(tr).size < MIN_BYTES) return log("skip-tiny " + dir);
-    const args = [TRACK_PY, "session-end", "--transcript", tr, "--cwd", dir, "--session", sid];
     if (process.env.TRACK_HOOK_NO_SPAWN === "1") return log("would-spawn " + dir + " " + sid);
-    spawn("python3", args, { detached: true, stdio: "ignore" }).unref();
+    let args = ["run-pending", "--cwd", dir];
+    try {
+      writeJob({ cwd: dir, session: sid, transcript: path.resolve(tr), ended_ms: Date.now() });
+    } catch (e) { // still try to save the notes, just without a job to fall back on
+      log("job-not-written " + dir + " " + sid + " " + String(e && e.message).slice(0, 200));
+      args = ["session-end", "--transcript", tr, "--cwd", dir, "--session", sid];
+    }
+    startWorker(args);
     log("spawned " + dir + " " + sid);
   } catch (e) {
     log("hook-error " + String(e && e.message).slice(0, 300));

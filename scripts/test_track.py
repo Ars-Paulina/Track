@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Self-check for track.py. Run: python3 scripts/test_track.py"""
-import hashlib, json, os, re, socket, subprocess, sys, tempfile, time, unittest
+import hashlib, json, os, re, signal, socket, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 
 TRACK = Path(__file__).resolve().parent / "track.py"
@@ -837,7 +837,141 @@ class TestSessionEndRerun(Base):
         self.assertNotIn("docs changed since prepare", log)
         for s in sids:
             self.assertIn(f"TOK-{s}\n", self.doc("CHANGELOG"), log)
+            self.assertIn(f"TOK-{s}\n", self.doc("STATE"), log)
+        self.assertEqual(self.queued(), [])
         self.assertEqual(sorted(self.calls()), [f"TOK-{s}" for s in sids])  # one model call each, no more
+
+    # ---- pending sessions: a killed worker, an old job, a job that keeps failing ----
+
+    def hook(self, *args, stdin="{}", **env):
+        r = subprocess.run(["node", str(HOOKS / "track-session-end.js"), *args], input=stdin, capture_output=True,
+                           text=True, timeout=30, env=dict(self.env, CLAUDE_CONFIG_DIR=str(self.tmp / "cfg"), **env))
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
+    def wait_for(self, cond, what):
+        end = time.monotonic() + 30
+        while not cond():
+            self.assertLess(time.monotonic(), end, f"timed out waiting for {what}")
+            time.sleep(0.05)
+
+    def queued(self, kind="json"):
+        return sorted((self.data / "pending").glob(f"*.{kind}"))
+
+    def queue(self, sid, ended):
+        (self.data / "pending").mkdir(exist_ok=True)
+        p = self.data / "pending" / f"{int(ended * 1000)}-{sid}.json"
+        p.write_text(json.dumps({"cwd": str(self.dir), "session": sid, "transcript": str(self.transcript(sid)), "ended": ended}))
+        return p
+
+    def docs_written_at(self, t):
+        for d in DOCS:
+            os.utime(self.dir / f"{d}.md", (t, t))
+
+    def test_red_killed_worker_is_replayed_at_next_session_start(self):
+        self.token_writer("if (tmp / 'block').exists():\n"
+                          "    (tmp / 'pgid.part').write_text(str(os.getpgrp())); os.rename(tmp / 'pgid.part', tmp / 'pgid')\n"
+                          "    time.sleep(60)")
+        (self.tmp / "block").touch()
+        self.hook(stdin=json.dumps({"cwd": str(self.dir), "session_id": "sx", "transcript_path": str(self.transcript("sx"))}))
+        self.wait_for((self.tmp / "pgid").exists, "the writer to start")
+        os.killpg(int((self.tmp / "pgid").read_text()), signal.SIGKILL)  # what a shutdown does: worker and writer die
+        self.assertNotIn("TOK-sx", self.doc("STATE"))
+        self.assertEqual(len(self.queued()), 1)
+        (self.tmp / "block").unlink()
+        self.hook("replay")
+        self.wait_for(lambda: not self.queued(), "the replay")
+        self.assertIn("TOK-sx", self.doc("STATE"), self.log.read_text())
+        self.assertIn("TOK-sx", self.doc("CHANGELOG"))
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_red_old_job_leaves_newer_state_alone(self):
+        self.token_writer()
+        ended = time.time() - 86400
+        self.queue("old", ended)
+        self.docs_written_at(ended + 1)  # one second newer is enough
+        before = self.doc("STATE")
+        self.run_t("run-pending")
+        self.assertEqual(self.doc("STATE"), before)
+        self.assertIn("TOK-old", self.doc("CHANGELOG"))
+        self.assertIn("left STATE alone", self.log.read_text())
+        self.assertEqual(self.queued(), [])
+
+    def test_green_leftovers_run_oldest_first_and_all_reach_state(self):
+        self.token_writer()
+        now = time.time()
+        self.docs_written_at(now - 500)
+        for sid, age in (("b", 200), ("a", 300), ("c", 100)):
+            self.queue(sid, now - age)
+        self.run_t("run-pending")
+        self.assertEqual(self.calls(), ["TOK-a", "TOK-b", "TOK-c"])
+        for sid in "abc":  # a replayed write counts as its session's end, so it does not make the next job "old"
+            self.assertIn(f"TOK-{sid}\n", self.doc("STATE"))
+        before = self.doc("STATE")
+        self.queue("late", now - 250)  # older than session b and c, whose notes are in STATE now
+        self.run_t("run-pending")
+        self.assertEqual(self.doc("STATE"), before)
+        self.assertIn("TOK-late", self.doc("CHANGELOG"))
+
+    def test_red_job_that_always_fails_stops_after_three_attempts(self):
+        self.token_writer("sys.exit('no luck')")
+        job = self.queue("bad", time.time())
+        before = self.snapshot_docs()
+        for attempt in (1, 2, 3):
+            self.run_t("run-pending")
+            self.assertEqual(len(self.calls()), attempt)
+            if attempt < 3:
+                self.run_t("run-pending")  # another session starts right away: too soon to try again
+                self.assertEqual(len(self.calls()), attempt)
+                job.write_text(json.dumps({**json.loads(job.read_text()), "retry_after": 0}))
+        self.assertEqual((len(self.queued()), len(self.queued("failed"))), (0, 1))
+        self.assertIn("gave up: 3 attempts", self.log.read_text())
+        self.run_t("run-pending")
+        self.assertEqual(len(self.calls()), 3)
+        self.assertEqual(self.snapshot_docs(), before)
+
+    def snapshot_docs(self):
+        return {d: self.doc(d) for d in DOCS}
+
+    def test_edge_retry_ignores_tmps_of_the_refused_attempt(self):
+        job = self.queue("sx", time.time())
+        live = self.dir / "STATE.md.sx.tmp"  # the resumed session's own /track update is under way
+        live.write_text("half")
+        self.stub(json.dumps({"STATE": "<!-- track:v1 -->\nheadings lost\n"}))
+        before = self.doc("STATE")
+        self.run_t("run-pending")
+        self.assertIn("dropped headings", self.log.read_text())
+        job.write_text(json.dumps({**json.loads(job.read_text()), "retry_after": 0}))
+        self.stub(json.dumps({"CHANGELOG": self.doc("CHANGELOG") + "- second try\n"}))
+        self.run_t("run-pending")
+        self.assertIn("second try", self.doc("CHANGELOG"))
+        self.assertEqual((self.doc("STATE"), live.read_text(), self.queued()), (before, "half", []))
+
+    def test_edge_session_that_ended_twice_runs_once(self):
+        self.token_writer()
+        self.queue("sx", time.time() - 50)
+        self.queue("sx", time.time())
+        self.run_t("run-pending")
+        self.assertEqual((self.calls(), self.queued()), (["TOK-sx"], []))
+
+    def test_edge_job_that_cannot_run_is_set_aside(self):
+        self.token_writer()
+        self.queue("gone", time.time())
+        (self.tmp / "gone.jsonl").unlink()
+        (self.data / "pending" / "1-broken.json").write_text("{nope")
+        self.run_t("run-pending")
+        self.assertEqual((self.calls(), self.queued(), len(self.queued("failed"))), ([], [], 2))
+
+    def test_edge_replay_hook_stays_quiet_when_it_should(self):
+        cfg_log = self.tmp / "cfg" / "logs" / "track.log"
+        self.hook("replay", TRACK_HOOK_NO_SPAWN="1")  # nothing queued
+        self.queue("sx", time.time())
+        self.hook("replay", TRACK_HOOK_NO_SPAWN="1", TRACK_CHILD="1")  # the worker's own claude -p child
+        self.write_picks(session_end_writer=False)
+        self.hook("replay", TRACK_HOOK_NO_SPAWN="1")
+        self.assertFalse(cfg_log.exists())
+        self.write_picks()
+        self.hook("replay", TRACK_HOOK_NO_SPAWN="1")
+        self.assertIn("would-replay 1", cfg_log.read_text())
 
 
 REPO = TRACK.parent.parent

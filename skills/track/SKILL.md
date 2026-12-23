@@ -57,6 +57,6 @@ Run `$T pick "$DIR"` in the background as in init step 1, give the user the URL,
 
 ## Where things live
 - Templates: `${CLAUDE_PLUGIN_ROOT}/skills/track/templates/`. Writer rules: `${CLAUDE_PLUGIN_ROOT}/skills/track/writer.md`.
-- Session end: the plugin's SessionEnd hook (`hooks/track-session-end.js`) → `$T session-end` (no-tools Haiku, log `logs/track.log` in the Claude config dir). Skipped (logged "skipped") when this session's in-session update succeeded and the transcript ended within 3 min of it; log lines carry the session id.
+- Session end: the plugin's SessionEnd hook (`hooks/track-session-end.js`) queues a job in `pending/` in track's data dir → `$T run-pending` (no-tools Haiku, one worker per folder, oldest session first; log `logs/track.log` in the Claude config dir). Skipped (logged "skipped") when this session's in-session update succeeded and the transcript ended within 3 min of it; log lines carry the session id. The job is removed when the pass is done. A job left by a killed or failed worker runs again at a later session start; after 3 attempts it is kept as `pending/*.failed` and logged as "gave up". If the docs are newer than the job's session, only RESEARCH, CHANGELOG and DECISIONS are updated from it.
 - A stable launcher `track` is written to `bin/` in track's data dir at session start, for other commands that call track.
 - Tests: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/test_track.py"`.
