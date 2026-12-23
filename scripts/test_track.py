@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Self-check for track.py. Run: python3 scripts/test_track.py"""
-import hashlib, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, time, unittest
+import datetime, hashlib, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 
 TRACK = Path(__file__).resolve().parent / "track.py"
@@ -964,6 +964,20 @@ class TestSessionEndRerun(Base):
         self.assertEqual(self.doc("STATE"), before, self.log.read_text())
         self.assertIn("TOK-idle", self.doc("CHANGELOG"))
 
+    def test_red_synthetic_reply_does_not_make_an_idle_session_look_recent(self):
+        self.token_writer()
+        now = time.time()
+        self.docs_written_at(now - 86400)
+        p = self.queue("idle", now - 5, last=now - 3 * 86400)
+        stamp = datetime.datetime.fromtimestamp(now - 6, datetime.timezone.utc).isoformat()
+        with open(json.loads(p.read_text())["transcript"], "a") as f:
+            f.write("\n" + json.dumps({"type": "assistant", "timestamp": stamp, "message": {
+                "model": "<synthetic>", "content": [{"type": "text", "text": "No response requested."}]}}) + "\n")
+        before = self.doc("STATE")
+        self.run_t("run-pending")
+        self.assertEqual(self.doc("STATE"), before, self.log.read_text())
+        self.assertIn("TOK-idle", self.doc("CHANGELOG"))
+
     def test_red_queue_order_is_last_message_not_close(self):
         self.token_writer()
         now = time.time()
@@ -1016,6 +1030,9 @@ class TestSessionEndRerun(Base):
         finally:
             shut.chmod(0o700)
         self.assertEqual(json.loads(p.read_text())["attempts"], 1)
+
+    def test_red_nul_in_a_transcript_path_does_not_block_the_queue(self):
+        self.bad_job_then_good(lambda p: p.write_text(json.dumps({**json.loads(p.read_text()), "transcript": "/tmp/a\0b"})))
 
     def test_red_wrong_types_in_a_job_do_not_block_the_queue(self):
         for field, value in (("attempts", "x"), ("attempts", None), ("retry_after", "soon"), ("retry_after", [])):

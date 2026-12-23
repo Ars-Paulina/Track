@@ -1447,6 +1447,8 @@ def last_message(transcript, _mtime):
                 d = json.loads(line)
                 if d.get("type") not in ("user", "assistant") or d.get("isMeta") or d.get("isSidechain"):
                     continue
+                if (d.get("message") or {}).get("model") == "<synthetic>":
+                    continue  # written by Claude Code itself, for example on resume
                 c = (d.get("message") or {}).get("content")
                 text = c if isinstance(c, str) else "".join(b.get("text") or "" for b in (c or [])[:1])
                 if d["type"] == "user" and re.match(r"\s*<(command-name|command-message|local-command-[a-z]+)>", text):
@@ -1462,7 +1464,7 @@ def known_until(job):
     """How recent the session's content is: its last message, not its close. An idle session may close days later."""
     try:
         last = last_message(job["transcript"], os.stat(job["transcript"]).st_mtime_ns)
-    except OSError:
+    except (OSError, ValueError):
         last = None  # run_job deals with a transcript it cannot read
     return min(job["ended"], time.time() if last is None else last, time.time())
 
